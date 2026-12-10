@@ -321,9 +321,11 @@ function searchRedirectCookies(headers, url) {
   } catch { return []; }
 
   const { hostname, pathname } = new URL(url);
+  const defaultPath = pathname.slice(0, pathname.lastIndexOf('/')) || '/';
   const fields = headers.getSetCookie?.();
+  const cookieFields = fields?.length ? fields : [headers.get('set-cookie') ?? ''];
   // A combined header can contain an Expires comma, which is followed by a date, not a cookie name and equals sign.
-  const cookies = fields?.length ? fields : (headers.get('set-cookie') ?? '').split(/,(?=\s*[^;,=\s]+=)/);
+  const cookies = cookieFields.flatMap((field) => field.split(/,(?=\s*[^;,=\s]+=)/));
   const applicable = new Map();
   for (const field of cookies) {
     const [pair, ...attributes] = field.split(';').map((part) => part.trim());
@@ -335,20 +337,26 @@ function searchRedirectCookies(headers, url) {
       const [name, ...value] = attribute.split('=');
       return [name.trim().toLowerCase(), value.join('=').trim()];
     }));
-    const domain = options.get('domain')?.replace(/^\./, '').toLowerCase();
-    if (domain && hostname !== domain && !hostname.endsWith('.' + domain)) continue;
-    const cookiePath = options.get('path');
-    if (cookiePath?.startsWith('/') && pathname !== cookiePath &&
+    const domain = options.get('domain')?.replace(/^\./, '').toLowerCase() || hostname;
+    if (hostname !== domain && !hostname.endsWith('.' + domain)) continue;
+    const path = options.get('path');
+    const cookiePath = path?.startsWith('/') ? path : defaultPath;
+    if (pathname !== cookiePath &&
         !pathname.startsWith(cookiePath.endsWith('/') ? cookiePath : cookiePath + '/')) continue;
-    const maxAge = options.get('max-age');
-    const expired = /^-?\d+$/.test(maxAge ?? '') ? Number(maxAge) <= 0 : Date.parse(options.get('expires')) <= Date.now();
-    if (expired) continue;
     const name = match[1];
     if (/^__(?:secure|host)-/i.test(name) && !options.has('secure')) continue;
     if (/^__host-/i.test(name) && (options.has('domain') || cookiePath !== '/')) continue;
-    applicable.set(name, pair);
+    const key = JSON.stringify([name, domain, cookiePath]);
+    const maxAge = options.get('max-age');
+    const expired = /^-?\d+$/.test(maxAge ?? '') ? Number(maxAge) <= 0 : Date.parse(options.get('expires')) <= Date.now();
+    if (expired) {
+      applicable.delete(key);
+    } else {
+      applicable.set(key, { pair, pathLength: cookiePath.length });
+    }
   }
-  return [...applicable.values()];
+  // Map replacement keeps creation order, and the stable sort keeps it for equal-length paths.
+  return [...applicable.values()].sort((a, b) => b.pathLength - a.pathLength).map(({ pair }) => pair);
 }
 function authHeaders(session) {
   const headers = { 'User-Agent': 'BookOrbit zlib' };

@@ -137,25 +137,73 @@ for (const [reason, location, cookie = 'challenge=fixture-token', status = 307] 
     { failure: 'error', message: `EAPI returned HTTP ${status}` }, reason);
   assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath, searchPath], reason);
 }
-for (const folded of [false, true]) {
+for (const fieldMode of ['separate', 'combined', 'fallback']) {
   const cookies = [
-    'challenge=fixture-token; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Path=/eapi',
-    'route="fixture-route=="; Domain=.example.invalid; Secure; HttpOnly',
+    'challenge=fixture-token; Path=/eapi; Expires=Wed, 21 Oct 2099 07:28:00 GMT',
+    'route="fixture-route=="; Domain=.example.invalid; Path=/eapi; Secure; HttpOnly',
     'remix_userkey=wrong-key; Path=/',
     'Remix_UserId=wrong-id; Path=/',
     'ignore=outside-path; Path=/eapi/other',
   ];
   const headers = new Headers({ location: 'https://example.invalid' + searchPath });
-  for (const cookie of folded ? [cookies.join(', ')] : cookies) headers.append('set-cookie', cookie);
+  const fields = {
+    separate: cookies,
+    combined: [cookies.slice(0, 2).join(', ')],
+    fallback: [cookies.join(', ')],
+  }[fieldMode];
+  for (const field of fields) headers.append('set-cookie', field);
   const redirect = challenge(headers);
-  if (folded) Object.defineProperty(redirect.headers, 'getSetCookie', { value: undefined });
-  else assert.deepEqual(redirect.headers.getSetCookie(), cookies);
+  if (fieldMode === 'fallback') Object.defineProperty(redirect.headers, 'getSetCookie', { value: undefined });
+  else assert.deepEqual(redirect.headers.getSetCookie(), fields, 'native headers preserve the original field boundaries');
   const setup = eapiCase([redirect, fixture('eapi-text.json')]);
-  await plugin.search(titleQuery, setup.config, setup.testHost);
+  const results = await plugin.search(titleQuery, setup.config, setup.testHost);
+  assert.equal(results[0].title, 'Pride and Prejudice', fieldMode);
+  assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath, searchPath, searchPath], fieldMode);
   const [, first, retry] = setup.calls;
   assert.deepEqual(retry, {
     ...first, headers: { ...first.headers, Cookie: `${first.headers.Cookie}; challenge=fixture-token; route="fixture-route=="` },
-  });
+  }, fieldMode + ' sends both eligible cookies and preserves the original POST and authentication');
+}
+for (const [reason, cookies, expectedCookies] of [
+  ['same-scope deletion', [
+    'route=fixture-route',
+    'route=; Domain=.SEARCH.EXAMPLE.INVALID; Path=/eapi/book; Max-Age=0',
+  ], []],
+  ['more specific path first', [
+    'route=fixture-root; Path=/',
+    'route=fixture-specific',
+  ], ['route=fixture-specific', 'route=fixture-root']],
+  ['deletion leaves the other path', [
+    'route=fixture-root; Path=/',
+    'route=fixture-specific; Path=/eapi/book',
+    'route=; Max-Age=0',
+  ], ['route=fixture-root']],
+  ['same-scope replacement keeps creation order', [
+    'route=fixture-original',
+    'other=fixture-second; Path=/eapi/book',
+    'route=fixture-replacement; Domain=search.example.invalid; Path=/eapi/book',
+  ], ['route=fixture-replacement', 'other=fixture-second']],
+  ['deletion leaves the other domain', [
+    'route=fixture-host',
+    'route=fixture-parent; Domain=example.invalid',
+    'route=; Domain=.EXAMPLE.INVALID; Max-Age=0',
+  ], ['route=fixture-host']],
+]) {
+  const headers = new Headers({ location: searchPath });
+  for (const cookie of cookies) headers.append('set-cookie', cookie);
+  const setup = eapiCase([challenge(headers), fixture('eapi-text.json')]);
+  setup.config.baseUrl = 'https://search.example.invalid';
+  const search = plugin.search(titleQuery, setup.config, setup.testHost);
+  if (expectedCookies.length === 0) {
+    await assert.rejects(search, { failure: 'error', message: 'EAPI returned HTTP 307' }, reason);
+    assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath, searchPath], reason);
+  } else {
+    const results = await search;
+    assert.equal(results[0].title, 'Pride and Prejudice', reason);
+    assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath, searchPath, searchPath], reason);
+    const [, first, retry] = setup.calls;
+    assert.ok(retry.headers.Cookie === [first.headers.Cookie, ...expectedCookies].join('; '), reason);
+  }
 }
 {
   const setup = eapiCase([]);
