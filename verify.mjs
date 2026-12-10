@@ -65,6 +65,7 @@ function eapiCase(searchReplies, loginReply = fixture('eapi-login.json'), loginH
       calls.push({ url, ...init });
       const login = url.endsWith('/user/login');
       const next = login ? loginReply : searchReplies.shift();
+      if (next instanceof Response) return next;
       const reply = next && Object.hasOwn(next, 'body') && Object.hasOwn(next, 'status') ? next : { body: next, status: 200 };
       return Response.json(reply.body,
         { status: login ? loginStatus : reply.status, headers: login ? loginHeaders : {} });
@@ -73,6 +74,125 @@ function eapiCase(searchReplies, loginReply = fixture('eapi-login.json'), loginH
   return { calls, logs, config, testHost };
 }
 const titleQuery = fixture('search-title.json').query;
+const searchPath = '/eapi/book/search';
+const loginPath = '/eapi/user/login';
+const challenge = (headers = { location: searchPath, 'set-cookie': 'challenge=fixture-token; Path=/; HttpOnly' },
+  status = 307) => new Response('fixture redirect body', { status, headers });
+{
+  const redirect = challenge();
+  const setup = eapiCase([redirect, fixture('eapi-text.json')]);
+  const fetch = setup.testHost.fetch;
+  setup.testHost.fetch = (url, init) => {
+    if (setup.calls.length === 2) assert.equal(redirect.bodyUsed, true, 'discard the first body before retrying');
+    return fetch(url, init);
+  };
+  const results = await plugin.search(titleQuery, setup.config, setup.testHost);
+  assert.equal(results[0].title, 'Pride and Prejudice');
+  assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath, searchPath, searchPath]);
+  const [, first, retry] = setup.calls;
+  assert.equal(first.method, 'POST');
+  assert.equal(first.redirect, 'manual');
+  assert.deepEqual(retry, {
+    ...first, headers: { ...first.headers, Cookie: `${first.headers.Cookie}; challenge=fixture-token` },
+  });
+}
+for (const [status, error] of [
+  [307, { failure: 'error', message: 'EAPI returned HTTP 307' }],
+  [429, { failure: 'throttled', message: 'EAPI is rate limiting requests' }],
+]) {
+  const setup = eapiCase([challenge(), challenge(undefined, status)]);
+  await assert.rejects(plugin.search(titleQuery, setup.config, setup.testHost), error);
+  assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath, searchPath, searchPath]);
+}
+for (const [reason, location, cookie = 'challenge=fixture-token', status = 307] of [
+  ['no Location', null],
+  ['empty Location', ' '],
+  ['malformed URL', 'https://['],
+  ['malformed absolute URL', 'https:' + searchPath],
+  ['empty authority', '///example.invalid' + searchPath],
+  ['malformed relative URL', '\\eapi\\book\\search'],
+  ['different host', 'https://other.example.invalid' + searchPath],
+  ['different scheme', 'http://example.invalid' + searchPath],
+  ['different port', 'https://example.invalid:8443' + searchPath],
+  ['different path', '/eapi/book/other'],
+  ['different query', searchPath + '?page=1'],
+  ['different fragment', searchPath + '#fragment'],
+  ['URL userinfo', 'https://fixture@example.invalid' + searchPath],
+  ['different redirect status', searchPath, 'challenge=fixture-token', 308],
+  ['no Set-Cookie', searchPath, null],
+  ['bad cookie name', searchPath, 'bad name=fixture-token'],
+  ['bad cookie value', searchPath, 'challenge=bad value'],
+  ['different cookie path', searchPath, 'challenge=fixture-token; Path=/eapi/book/searc'],
+  ['different cookie domain', searchPath, 'challenge=fixture-token; Domain=other.example.invalid'],
+  ['expired cookie date', searchPath, 'challenge=fixture-token; Expires=Thu, 01 Jan 1970 00:00:00 GMT'],
+  ['expired max age takes precedence', searchPath, 'challenge=fixture-token; Max-Age=0; Expires=Wed, 21 Oct 2099 07:28:00 GMT'],
+  ['invalid host cookie prefix', searchPath, '__Host-challenge=fixture-token; Secure; Path=/eapi'],
+  ['auth cookie alone', searchPath, 'REMIX_USERID=wrong-id; Path=/'],
+]) {
+  const headers = new Headers();
+  if (location !== null) headers.set('location', location);
+  if (cookie !== null) headers.set('set-cookie', cookie);
+  const setup = eapiCase([challenge(headers, status)]);
+  await assert.rejects(plugin.search(titleQuery, setup.config, setup.testHost),
+    { failure: 'error', message: `EAPI returned HTTP ${status}` }, reason);
+  assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath, searchPath], reason);
+}
+for (const folded of [false, true]) {
+  const cookies = [
+    'challenge=fixture-token; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Path=/eapi',
+    'route="fixture-route=="; Domain=.example.invalid; Secure; HttpOnly',
+    'remix_userkey=wrong-key; Path=/',
+    'Remix_UserId=wrong-id; Path=/',
+    'ignore=outside-path; Path=/eapi/other',
+  ];
+  const headers = new Headers({ location: 'https://example.invalid' + searchPath });
+  for (const cookie of folded ? [cookies.join(', ')] : cookies) headers.append('set-cookie', cookie);
+  const redirect = challenge(headers);
+  if (folded) Object.defineProperty(redirect.headers, 'getSetCookie', { value: undefined });
+  else assert.deepEqual(redirect.headers.getSetCookie(), cookies);
+  const setup = eapiCase([redirect, fixture('eapi-text.json')]);
+  await plugin.search(titleQuery, setup.config, setup.testHost);
+  const [, first, retry] = setup.calls;
+  assert.deepEqual(retry, {
+    ...first, headers: { ...first.headers, Cookie: `${first.headers.Cookie}; challenge=fixture-token; route="fixture-route=="` },
+  });
+}
+{
+  const setup = eapiCase([]);
+  const authCookie = 'remix_userid=42; remix_userkey=fixture-session-key';
+  const isbn = '9780141439518';
+  const title = host.buildSearchText(titleQuery);
+  const fetch = setup.testHost.fetch;
+  const searches = new Map();
+  const searchOrder = [];
+  setup.testHost.fetch = async (url, init) => {
+    if (url.endsWith(loginPath)) return fetch(url, init);
+    const message = new URLSearchParams(init.body).get('message');
+    searchOrder.push(message);
+    const cookie = message === isbn ? 'challenge=fixture-isbn' : 'challenge=fixture-title';
+    const requests = searches.get(message) ?? [];
+    searches.set(message, requests);
+    requests.push(init.headers.Cookie);
+    if (requests.length === 1) return challenge({ location: searchPath, 'set-cookie': cookie });
+    return Response.json(fixture('eapi-text.json'));
+  };
+  const results = await plugin.search({ ...titleQuery, isbn13: isbn }, setup.config, setup.testHost);
+  assert.equal(results[0].title, 'Pride and Prejudice');
+  assert.deepEqual(searchOrder.slice(0, 2), [isbn, title], 'both searches start before either retries');
+  await plugin.search(titleQuery, setup.config, setup.testHost);
+  assert.deepEqual(searches.get(isbn), [authCookie, authCookie + '; challenge=fixture-isbn']);
+  assert.deepEqual(searches.get(title), [authCookie, authCookie + '; challenge=fixture-title', authCookie]);
+  assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath]);
+}
+{
+  const setup = eapiCase([], fixture('eapi-login.json'),
+    { location: loginPath, 'set-cookie': 'challenge=fixture-token' }, 307);
+  await assert.rejects(plugin.search(titleQuery, setup.config, setup.testHost),
+    { failure: 'error', message: 'EAPI returned HTTP 307' });
+  assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath]);
+  assert.equal(setup.calls[0].method, 'POST');
+  assert.equal(setup.calls[0].redirect, 'manual');
+}
 function deferred() {
   let resolve;
   const promise = new Promise((done) => { resolve = done; });

@@ -1,5 +1,5 @@
 /** BookOrbit API v1 indexer. EAPI by default; mock mode stays available offline. */
-const VERSION = '0.1.5';
+const VERSION = '0.1.6';
 const UPDATE_CHANNEL = {"manifestUrl":"https://raw.githubusercontent.com/thetoadsage/bookorbit-zlib-plugin/main/updates/zlib.json","ed25519PublicKey":"KTEha_IggcdSW-p1rD8C3futl41KsOIZrS11OqF7R3M"}; // scripts/sign-update.mjs fills this with the publisher's public key and URL.
 const FORMATS = ['epub', 'azw3', 'mobi', 'pdf'];
 const MOCK_BOOKS = [{
@@ -286,8 +286,19 @@ async function post(config, host, path, params, session, inspectHeaders) {
   const headers = { 'Content-Type': 'application/x-www-form-urlencoded', ...authHeaders(session) };
   let response;
   const url = eapiUrl(config, path, host);
-  try { response = await host.fetch(url, { method: 'POST', headers, body: new URLSearchParams(params).toString(), redirect: 'manual' }); }
-  catch (error) {
+  const request = { method: 'POST', headers, body: new URLSearchParams(params).toString(), redirect: 'manual' };
+  try {
+    response = await host.fetch(url, request);
+    if (path === '/eapi/book/search' && response.status === 307) {
+      const cookies = searchRedirectCookies(response.headers, url);
+      if (cookies.length) {
+        await response.body?.cancel();
+        response = await host.fetch(url, {
+          ...request, headers: { ...headers, Cookie: [headers.Cookie, ...cookies].filter(Boolean).join('; ') },
+        });
+      }
+    }
+  } catch (error) {
     if (error?.failure) throw error;
     if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw host.fail('timeout', 'EAPI request timed out');
     throw host.fail('unreachable', 'EAPI request could not be completed');
@@ -299,6 +310,45 @@ async function post(config, host, path, params, session, inspectHeaders) {
   inspectHeaders?.(response.headers);
   try { return await response.json(); }
   catch { throw host.fail('error', 'EAPI returned invalid JSON'); }
+}
+function searchRedirectCookies(headers, url) {
+  const location = headers?.get('location')?.trim();
+  if (!location || /[\s\\]/.test(location)) return [];
+  if (/^[a-z][a-z\d+.-]*:/i.test(location) && !/^https:\/\/[^/]/i.test(location)) return [];
+  if (location.startsWith('///')) return [];
+  try {
+    if (new URL(location, url).href !== url) return [];
+  } catch { return []; }
+
+  const { hostname, pathname } = new URL(url);
+  const fields = headers.getSetCookie?.();
+  // A combined header can contain an Expires comma, which is followed by a date, not a cookie name and equals sign.
+  const cookies = fields?.length ? fields : (headers.get('set-cookie') ?? '').split(/,(?=\s*[^;,=\s]+=)/);
+  const applicable = new Map();
+  for (const field of cookies) {
+    const [pair, ...attributes] = field.split(';').map((part) => part.trim());
+    const match = /^([!#$%&'*+\-.^_`|~\w]+)=(.*)$/.exec(pair);
+    if (!match || /^remix_user(?:id|key)$/i.test(match[1])) continue;
+    const value = match[2].replace(/^"(.*)"$/, '$1');
+    if (!/^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*$/.test(value)) continue;
+    const options = new Map(attributes.map((attribute) => {
+      const [name, ...value] = attribute.split('=');
+      return [name.trim().toLowerCase(), value.join('=').trim()];
+    }));
+    const domain = options.get('domain')?.replace(/^\./, '').toLowerCase();
+    if (domain && hostname !== domain && !hostname.endsWith('.' + domain)) continue;
+    const cookiePath = options.get('path');
+    if (cookiePath?.startsWith('/') && pathname !== cookiePath &&
+        !pathname.startsWith(cookiePath.endsWith('/') ? cookiePath : cookiePath + '/')) continue;
+    const maxAge = options.get('max-age');
+    const expired = /^-?\d+$/.test(maxAge ?? '') ? Number(maxAge) <= 0 : Date.parse(options.get('expires')) <= Date.now();
+    if (expired) continue;
+    const name = match[1];
+    if (/^__(?:secure|host)-/i.test(name) && !options.has('secure')) continue;
+    if (/^__host-/i.test(name) && (options.has('domain') || cookiePath !== '/')) continue;
+    applicable.set(name, pair);
+  }
+  return [...applicable.values()];
 }
 function authHeaders(session) {
   const headers = { 'User-Agent': 'BookOrbit zlib' };
