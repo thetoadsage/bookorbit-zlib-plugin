@@ -288,16 +288,9 @@ async function post(config, host, path, params, session, inspectHeaders) {
   const url = eapiUrl(config, path, host);
   const request = { method: 'POST', headers, body: new URLSearchParams(params).toString(), redirect: 'manual' };
   try {
-    response = await host.fetch(url, request);
-    if (path === '/eapi/book/search' && response.status === 307) {
-      const cookies = searchRedirectCookies(response.headers, url);
-      if (cookies.length) {
-        await response.body?.cancel();
-        response = await host.fetch(url, {
-          ...request, headers: { ...headers, Cookie: [headers.Cookie, ...cookies].filter(Boolean).join('; ') },
-        });
-      }
-    }
+    response = path === '/eapi/book/search'
+      ? await fetchWithScopedRetry(host, url, request, 'search')
+      : await host.fetch(url, request);
   } catch (error) {
     if (error?.failure) throw error;
     if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw host.fail('timeout', 'EAPI request timed out');
@@ -311,7 +304,39 @@ async function post(config, host, path, params, session, inspectHeaders) {
   try { return await response.json(); }
   catch { throw host.fail('error', 'EAPI returned invalid JSON'); }
 }
-function searchRedirectCookies(headers, url) {
+// Only retry the original request. Never send credentials to a redirect target.
+async function fetchWithScopedRetry(host, url, request, operation) {
+  const response = await host.fetch(url, request);
+  if (response.status !== 307) return response;
+  const cookies = redirectCookies(response.headers, url);
+  await response.body?.cancel();
+  if (!cookies.length) {
+    host.logger.warn(`[zlib.${operation}] HTTP 307 reason=${redirectReason(response.headers, url)}`);
+    return response;
+  }
+  const headers = { ...request.headers, Cookie: [request.headers.Cookie, ...cookies].filter(Boolean).join('; ') };
+  const retry = await host.fetch(url, { ...request, headers });
+  if (retry.status === 307) {
+    await retry.body?.cancel();
+    host.logger.warn(`[zlib.${operation}] HTTP 307 reason=retry-limit`);
+  }
+  return retry;
+}
+
+// Diagnostic labels only: Location may contain signed parameters or personal data.
+function redirectReason(headers, url) {
+  const location = headers.get('location')?.trim();
+  if (!location) return 'missing-location';
+  try {
+    const source = new URL(url);
+    const target = new URL(location, source);
+    if (target.protocol !== 'https:') return 'non-https';
+    if (target.origin !== source.origin) return 'other-origin';
+    if (target.pathname !== source.pathname) return 'other-path';
+    return target.href === source.href ? 'no-eligible-cookie' : 'changed-url';
+  } catch { return 'invalid-location'; }
+}
+function redirectCookies(headers, url) {
   const location = headers?.get('location')?.trim();
   if (!location || /[\s\\]/.test(location)) return [];
   if (/^[a-z][a-z\d+.-]*:/i.test(location) && !/^https:\/\/[^/]/i.test(location)) return [];
@@ -370,9 +395,9 @@ function authHeaders(session) {
 async function getFileResponse(config, host, path, session) {
   let response;
   try {
-    response = await host.fetch(eapiUrl(config, path, host), {
+    response = await fetchWithScopedRetry(host, eapiUrl(config, path, host), {
       method: 'GET', headers: authHeaders(session), redirect: 'manual',
-    });
+    }, 'resolve');
   } catch (error) {
     if (error?.failure) throw error;
     if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw host.fail('timeout', 'Z-Library file request timed out');
