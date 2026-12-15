@@ -1,5 +1,5 @@
 /** BookOrbit API v1 indexer. EAPI by default; mock mode stays available offline. */
-const VERSION = '0.1.7';
+const VERSION = '0.1.8';
 const UPDATE_CHANNEL = {"manifestUrl":"https://raw.githubusercontent.com/thetoadsage/bookorbit-zlib-plugin/main/updates/zlib.json","ed25519PublicKey":"KTEha_IggcdSW-p1rD8C3futl41KsOIZrS11OqF7R3M"}; // scripts/sign-update.mjs fills this with the publisher's public key and URL.
 const FORMATS = ['epub', 'azw3', 'mobi', 'pdf'];
 const MOCK_BOOKS = [{
@@ -413,12 +413,32 @@ async function getFileResponse(config, host, path, session) {
   if (data?.success === 0 && isAuthFailure(data)) throw host.fail('unauthorized', 'Z-Library session expired');
   return data;
 }
+const graphemes = typeof globalThis.Intl?.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+
 function fileName(title, author, format) {
   const safe = (value) => String(value ?? '')
+    .replace(/[\uD800-\uDFFF]/gu, '\uFFFD')
     .replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, ' ')
     .replace(/\s+/g, ' ').replace(/^[.\s]+|[.\s]+$/g, '').trim();
-  const name = [safe(title), safe(author)].filter(Boolean).join(' - ').slice(0, 150)
-    .replace(/[.\s]+$/g, '') || 'book';
+  const cleanTitle = safe(title);
+  const separator = ' - ';
+  const full = [cleanTitle, safe(author)].filter(Boolean).join(separator);
+  // Keep the existing UTF-16 limit and reserve space for BookOrbit's import prefix and extension.
+  let stem = '';
+  let bytes = 0;
+  for (const part of graphemes?.segment(full) ?? full) {
+    const text = typeof part === 'string' ? part : part.segment;
+    if (stem.length + text.length > 150) break;
+    bytes += Buffer.byteLength(text, 'utf8');
+    if (bytes > 200) break;
+    stem += text;
+  }
+  // Drop only the inserted separator if no author text fit.
+  if (cleanTitle && stem.length > cleanTitle.length && stem.length <= cleanTitle.length + separator.length) {
+    stem = cleanTitle;
+  }
+  const name = stem.replace(/[.\s]+$/g, '') || 'book';
   return `${name}.${format}`;
 }
 function normalizeBook(book, formats) {
