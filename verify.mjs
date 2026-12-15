@@ -749,6 +749,37 @@ for (const path of ['/user/login', '/book/search', '/file']) {
   assert.match(setup.calls[1].headers.Cookie, /remix_userid=/);
   assert.equal(setup.logs.some((line) => /fixture-session-key|fixture-password|download\.example/.test(line)), false);
 }
+const filePath = '/eapi/book/101/AbC123/file';
+const fileChallenge = (location = filePath) => challenge({ location, 'set-cookie': 'challenge=fixture-token; Path=/eapi/book' });
+{
+  const setup = eapiCase([fileChallenge(), fixture('eapi-file-success.json'), fixture('eapi-file-success.json')]);
+  const result = await plugin.resolveFile(selectedRelease, setup.config, setup.testHost);
+  assert.equal(result.format, 'epub');
+  const [, first, retry] = setup.calls;
+  assert.equal(retry.url, first.url);
+  assert.equal(retry.method, 'GET');
+  assert.equal(retry.redirect, 'manual');
+  assert.deepEqual(retry.headers, { ...first.headers, Cookie: `${first.headers.Cookie}; challenge=fixture-token` });
+  await plugin.resolveFile(selectedRelease, setup.config, setup.testHost);
+  assert.equal(setup.calls[3].headers.Cookie, first.headers.Cookie, 'cookie is request-scoped');
+  assert.deepEqual(setup.logs, ['[zlib.resolve] format=epub', '[zlib.resolve] format=epub']);
+}
+for (const [response, reason, attempts = 1] of [
+  [fileChallenge('https://other.invalid/?secret=fixture-token'), 'other-origin'],
+  [fileChallenge('http://example.invalid' + filePath), 'non-https'],
+  [fileChallenge('/login?secret=fixture-token'), 'other-path'],
+  [fileChallenge(filePath + '?secret=fixture-token'), 'changed-url'],
+  [challenge({}), 'missing-location'],
+  [fileChallenge('https://['), 'invalid-location'],
+  [challenge({ location: filePath }), 'no-eligible-cookie'],
+  [fileChallenge(), 'retry-limit', 2],
+]) {
+  const setup = eapiCase([response, fileChallenge()]);
+  await assert.rejects(plugin.resolveFile(selectedRelease, setup.config, setup.testHost),
+    { failure: 'error', message: 'Z-Library file endpoint returned HTTP 307' });
+  assert.equal(setup.calls.length, 1 + attempts, reason);
+  assert.deepEqual(setup.logs, [`[zlib.resolve] HTTP 307 reason=${reason}`]);
+}
 for (const [fixtureName, expected] of [
   ['eapi-file-no-object.json', /no file record/],
   ['eapi-file-no-link.json', /no download link/],
