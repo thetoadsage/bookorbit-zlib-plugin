@@ -2,13 +2,13 @@
 
 Search Z-Library by ISBN, title, and author, then download ebooks in **EPUB, AZW3, MOBI, or PDF** format.
 
-**Latest release:** [v0.1.6](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases/tag/v0.1.6) · [Release history](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases)
+**Latest release:** [v0.1.7](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases/tag/v0.1.7) · [Release history](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases)
 
 Requires a Z-Library account. The plugin uses the unofficial EAPI, which may change. BookOrbit manages credentials and downloads; the plugin keeps sessions in memory and does not log credentials or resolved download links.
 
 ## Installation
 
-1. Download [`index.mjs` from v0.1.6](https://raw.githubusercontent.com/thetoadsage/bookorbit-zlib-plugin/v0.1.6/indexers/zlib/index.mjs). This is the only file needed.
+1. Download [`index.mjs` from v0.1.7](https://raw.githubusercontent.com/thetoadsage/bookorbit-zlib-plugin/v0.1.7/indexers/zlib/index.mjs). This is the only file needed.
 2. Open **Sources** in BookOrbit's request settings, select **Install plugin**, and upload the file.
 3. Leave **Provider** set to `eapi` and **Base URL** set to `https://z-lib.gd`, unless your EAPI address differs.
 4. Enter your **Z-Library email** and put your **Z-Library password** in BookOrbit's **API key** field.
@@ -38,9 +38,13 @@ By default, the plugin searches **ISBN and title/author together**. This can fin
 
 Combined mode starts up to two searches, one for ISBN and one for title and author. If one fails before BookOrbit's overall deadline, results from the other are retained with a generic log warning. A failure with no results remains an error.
 
-If the EAPI returns HTTP 307 to the same HTTPS search URL and sets an eligible cookie, the plugin retries that POST once. The retry preserves the request body and authentication. The added cookies apply only to that request.
+File sizes are included when available. The plugin requests a fresh download link when you grab a release.
 
-File sizes are included when available. Download links are resolved fresh when you grab a release.
+### HTTP 307 during search or download
+
+If the EAPI redirects a search or download-link request back to the exact same HTTPS URL and sets an eligible cookie, the plugin retries once. It preserves authentication and the original request body. The extra cookies apply only to that retry.
+
+Thanks to [@atulrnt](https://github.com/atulrnt) for [fixing file resolution](https://github.com/thetoadsage/bookorbit-zlib-plugin/pull/17) when searches succeeded but downloads failed with HTTP 307.
 
 ## Updates and compatibility
 
@@ -48,7 +52,7 @@ Use **Check for updates** in BookOrbit's request settings. Automatic signed upda
 
 The [update manifest](updates/zlib.json) and runtime are served from this repository's `main` branch; no GitHub login is required. Version `0.1.0` installations without update metadata need a manual reinstall before they can check for updates.
 
-The plugin uses **BookOrbit plugin API v1**. Version 0.1.6 was verified with BookOrbit v3.12.0 through its signed updater, Test Connection, release search, and EPUB download and import on `z-library.ec`. The offline regression suite covers the HTTP 307 retry. [Release notes](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases/tag/v0.1.6).
+The plugin uses **BookOrbit plugin API v1**. BookOrbit v3.12.0 installed [v0.1.7](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases/tag/v0.1.7) through its signed updater. Live tests confirmed that search and file resolution both recovered from HTTP 307 on `z-lib.sk`. On `z-library.ec`, Test Connection, search and EPUB download passed. The EPUB imported into an isolated Book Dock matched the download byte for byte.
 
 <details>
 <summary>Manual container installation</summary>
