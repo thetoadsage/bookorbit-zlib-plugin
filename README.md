@@ -2,13 +2,13 @@
 
 Search Z-Library by ISBN, title, and author, then download ebooks in **EPUB, AZW3, MOBI, or PDF** format.
 
-**Latest release:** [v0.1.7](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases/tag/v0.1.7) · [Release history](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases)
+[**Latest release**](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases/latest) · [Release history](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases)
 
 Requires a Z-Library account. The plugin uses the unofficial EAPI, which may change. BookOrbit manages credentials and downloads; the plugin keeps sessions in memory and does not log credentials or resolved download links.
 
 ## Installation
 
-1. Download [`index.mjs` from v0.1.7](https://raw.githubusercontent.com/thetoadsage/bookorbit-zlib-plugin/v0.1.7/indexers/zlib/index.mjs). This is the only file needed.
+1. Open the [latest release](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases/latest) and select **Download index.mjs** in the release notes. You only need that file.
 2. Open **Sources** in BookOrbit's request settings, select **Install plugin**, and upload the file.
 3. Leave **Provider** set to `eapi` and **Base URL** set to `https://z-lib.gd`, unless your EAPI address differs.
 4. Enter your **Z-Library email** and put your **Z-Library password** in BookOrbit's **API key** field.
@@ -50,9 +50,9 @@ Thanks to [@atulrnt](https://github.com/atulrnt) for [fixing file resolution](ht
 
 Use **Check for updates** in BookOrbit's request settings. Automatic signed updates are optional. BookOrbit verifies the downloaded file's **SHA-256 checksum and Ed25519 signature** before installing it.
 
-The [update manifest](updates/zlib.json) and runtime are served from this repository's `main` branch; no GitHub login is required. Version `0.1.0` installations without update metadata need a manual reinstall before they can check for updates.
+The plugin uses **BookOrbit plugin API v1**. BookOrbit fetches the [update manifest](updates/zlib.json) and plugin from this repository's `main` branch. If your installation lacks update metadata, reinstall the plugin once using the steps above to enable update checks.
 
-The plugin uses **BookOrbit plugin API v1**. BookOrbit v3.12.0 installed [v0.1.7](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases/tag/v0.1.7) through its signed updater. Live tests confirmed that search and file resolution both recovered from HTTP 307 on `z-lib.sk`. On `z-library.ec`, Test Connection, search and EPUB download passed. The EPUB imported into an isolated Book Dock matched the download byte for byte.
+See the [release notes](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases) for changes and tested BookOrbit versions.
 
 <details>
 <summary>Manual container installation</summary>
