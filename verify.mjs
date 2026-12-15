@@ -854,10 +854,37 @@ for (const [status, failure] of [[401, 'unauthorized'], [404, 'error'], [429, 't
   } }]);
   await assert.rejects(plugin.resolveFile(selectedRelease, setup.config, setup.testHost), { failure: 'error' });
 }
-{
-  const setup = eapiCase([fixture('eapi-file-success.json')]);
-  const file = await plugin.resolveFile({ ...selectedRelease, title: 'X'.repeat(300), author: 'Y'.repeat(300) },
-    setup.config, setup.testHost);
-  assert.equal(file.fileName.length <= 155, true, 'filename capped');
+const hasGraphemes = typeof globalThis.Intl?.Segmenter === 'function';
+for (const [title, author, expected, extension] of [
+  ['界'.repeat(66), 'Author', '界'.repeat(66), 'epub'],
+  ['界'.repeat(65), '作者', '界'.repeat(65), 'epub'],
+  ['X'.repeat(148), 'Author', 'X'.repeat(148), 'pdf'],
+  ['Title -', '', 'Title -', 'epub'],
+  ['Bad\ud800Title\udc00', '😀', 'Bad�Title� - 😀', 'epub'],
+  ['界'.repeat(66) + 'e\u0301', '', '界'.repeat(66) + (hasGraphemes ? '' : 'e'), 'epub'],
+  ['界'.repeat(64) + '👩‍💻', '', '界'.repeat(64) + (hasGraphemes ? '' : '👩\u200d'), 'mobi'],
+  ['界'.repeat(63) + '👩‍💻X', '', '界'.repeat(63) + '👩‍💻', 'epub'],
+  ['X'.repeat(149) + 'e\u0301', '', 'X'.repeat(149) + (hasGraphemes ? '' : 'e'), 'pdf'],
+  ['a' + '\u0301'.repeat(200), '', hasGraphemes ? 'book' : 'a' + '\u0301'.repeat(99), 'epub'],
+  // BookOrbit stages downloads separately even when the distinguishing suffix does not fit.
+  ['界'.repeat(66) + '甲', 'A', '界'.repeat(66), 'epub'],
+  ['界'.repeat(66) + '乙', 'B', '界'.repeat(66), 'epub'],
+  ['诗'.repeat(80), '作者', '诗'.repeat(66), 'epub'],
+  ['日本語', 'あ'.repeat(80), '日本語 - ' + 'あ'.repeat(62), 'pdf'],
+  ['😀'.repeat(51), '', '😀'.repeat(50), 'mobi'],
+  ['A' + '界'.repeat(65) + '😀Z', '', 'A' + '界'.repeat(65) + '😀', 'azw3'],
+  ['é'.repeat(99) + '界', '', 'é'.repeat(99), 'epub'],
+  ['X'.repeat(149) + '😀', '', 'X'.repeat(149), 'epub'],
+  ['X'.repeat(300), 'Y'.repeat(300), 'X'.repeat(150), 'epub'],
+  ['界'.repeat(66) + '. 文字', '', '界'.repeat(66), 'epub'],
+  ['...', ' / ', 'book', 'epub'],
+]) {
+  const response = fixture('eapi-file-success.json');
+  response.file.extension = extension;
+  const setup = eapiCase([response]);
+  const release = Object.freeze({ ...selectedRelease, title, author });
+  const file = await plugin.resolveFile(release, setup.config, setup.testHost);
+  assert.equal(file.fileName, `${expected}.${extension}`);
+  assert.ok(Buffer.byteLength(file.fileName, 'utf8') <= 200 + 1 + extension.length);
 }
 console.log('zlib: all offline checks passed');
