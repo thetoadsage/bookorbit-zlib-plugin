@@ -6,15 +6,60 @@ Search Z-Library by ISBN, title, and author, then download ebooks in **EPUB, AZW
 
 Requires a Z-Library account. The plugin uses the unofficial EAPI, which may change. BookOrbit manages credentials and downloads; the plugin keeps sessions in memory and does not log credentials or resolved download links.
 
-## Installation
+## Installation guide
 
-1. Open the [latest release](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases/latest) and select **Download index.mjs** in the release notes. You only need that file.
-2. Open **Sources** in BookOrbit's request settings, select **Install plugin**, and upload the file.
-3. Leave **Provider** set to `eapi` and **Base URL** set to `https://z-lib.gd`, unless your EAPI address differs.
-4. Enter your **Z-Library email** and put your **Z-Library password** in BookOrbit's **API key** field.
-5. Save the source and select **Test connection**.
+[**Download index.mjs**](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases/latest/download/index.mjs) from the latest release. Skip the source code archives. The version shown in the screenshots may differ from yours.
 
-Browser installation and signed updates activate without a restart.
+### Install the plugin
+
+1. In BookOrbit’s request settings, open **Sources**. Under **Plugins**, select **Install plugin** and upload `index.mjs`.
+2. In **Install this plugin?**, check that the name is **Z-Library** and the type is `zlib`. Review the code and permissions, then select **Install plugin**.
+
+<details>
+<summary>Show screenshots for steps 1–2</summary>
+
+![Step 1. Install plugin in the upper-right corner of Plugins](docs/setup/install.png)
+
+![Step 2. Install plugin at the bottom of the confirmation dialog](docs/setup/confirm.png)
+
+</details>
+
+### Configure the indexer
+
+In the **Add indexer** form for **Z-Library**, fill in the following fields.
+
+3. Use `https://z-lib.gd` for **Base URL** or choose another [Z-Library mirror](#z-library-mirrors).
+4. Enter your **Z-Library password** in **API key**. You don’t need a separate API key.
+5. Under **Access**, leave **Provider (mock or eapi)** set to `eapi` for live searches.
+
+<details>
+<summary>Show screenshot for steps 3–5</summary>
+
+![Steps 3–5. Base URL and API key under Connection, then Provider under Access](docs/setup/connection.png)
+
+</details>
+
+6. Scroll down and enter your **Z-Library email**. Select at least one **Ebook format** and optionally add **Languages**.
+7. Leave **Enabled** on and select **Save**.
+
+<details>
+<summary>Show screenshot for steps 6–7</summary>
+
+![Steps 6–7. Z-Library email above the search options and Save at the bottom left](docs/setup/save.png)
+
+</details>
+
+Select **Test connection** on the saved source to verify your setup. Browser installation and signed updates take effect without a restart.
+
+### Z-Library mirrors
+
+You can use any trusted Z-Library mirror that supports EAPI over HTTPS. Enter just the base address, without `/eapi` or a login path.
+
+- `https://z-lib.gd` (default)
+- `https://z-lib.sk`
+- `https://z-library.sk`
+
+Mirror availability varies by region. If a mirror is unreachable, change **Base URL**, select **Save**, then run **Test connection** again. Verify the domain before using it because the plugin sends your login details to that address.
 
 ## Settings
 
