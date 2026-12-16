@@ -8,7 +8,7 @@ Requires a Z-Library account. The plugin uses the unofficial EAPI, which may cha
 
 ## Installation guide
 
-Open the [latest release](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases/latest) and select **Download index.mjs**. You only need that file. The version shown in the screenshots may differ from yours.
+[**Download index.mjs**](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases/latest/download/index.mjs) from the latest release. Skip the source code archives. The version shown in the screenshots may differ from yours.
 
 ### Install the plugin
 
@@ -28,7 +28,7 @@ Open the [latest release](https://github.com/thetoadsage/bookorbit-zlib-plugin/r
 
 In the **Add indexer** form for **Z-Library**, fill in the following fields.
 
-3. Leave **Base URL** set to `https://z-lib.gd` unless you use a different trusted Z-Library EAPI address.
+3. Use `https://z-lib.gd` for **Base URL** or choose another [Z-Library mirror](#z-library-mirrors).
 4. Enter your **Z-Library password** in **API key**. You don’t need a separate API key.
 5. Under **Access**, leave **Provider (mock or eapi)** set to `eapi` for live searches.
 
@@ -50,6 +50,16 @@ In the **Add indexer** form for **Z-Library**, fill in the following fields.
 </details>
 
 Select **Test connection** on the saved source to verify your setup. Browser installation and signed updates take effect without a restart.
+
+### Z-Library mirrors
+
+You can use any trusted Z-Library mirror that supports EAPI over HTTPS. Enter just the base address, without `/eapi` or a login path.
+
+- `https://z-lib.gd` (default)
+- `https://z-lib.sk`
+- `https://z-library.sk`
+
+Mirror availability varies by region. If a mirror is unreachable, change **Base URL**, select **Save**, then run **Test connection** again. Verify the domain before using it because the plugin sends your login details to that address.
 
 ## Settings
 
