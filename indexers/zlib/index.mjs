@@ -1,5 +1,5 @@
 /** BookOrbit API v1 indexer. EAPI by default; mock mode stays available offline. */
-const VERSION = '0.1.9';
+const VERSION = '0.1.10';
 const UPDATE_CHANNEL = {"manifestUrl":"https://raw.githubusercontent.com/thetoadsage/bookorbit-zlib-plugin/main/updates/zlib.json","ed25519PublicKey":"KTEha_IggcdSW-p1rD8C3futl41KsOIZrS11OqF7R3M"}; // scripts/sign-update.mjs fills this with the publisher's public key and URL.
 const FORMATS = ['epub', 'azw3', 'mobi', 'pdf'];
 const MOCK_BOOKS = [{
@@ -8,6 +8,12 @@ const MOCK_BOOKS = [{
   url: 'https://www.gutenberg.org/ebooks/1342.epub3.images',
 }];
 const sessions = new Map(); // remix values stay in this process
+const cooldowns = new Map();
+const TRANSIENT_STATUS = new Set([500, 502, 503, 504]);
+const TRANSIENT_CODE = new Set(['ECONNRESET', 'EPIPE', 'EAI_AGAIN', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT']);
+const RETRY_WINDOW_MS = 8000;
+const PARTIAL_GRACE_MS = 1500;
+const MAX_COOLDOWN_MS = 60 * 60 * 1000;
 const LANGUAGE_NAMES = { en: 'english', eng: 'english', de: 'german', deu: 'german', fr: 'french', fra: 'french', es: 'spanish', spa: 'spanish', tl: 'tagalog', tgl: 'tagalog', tw: 'twi', twi: 'twi' };
 const LANGUAGE_CODES = { english: 'en', german: 'de', french: 'fr', spanish: 'es', tagalog: 'tl', twi: 'tw' };
 const languageDisplayNames = new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' });
@@ -37,28 +43,49 @@ const mockProvider = {
 
 const eapiProvider = {
   async search(query, config, host, formats, signal) {
-    let session = await login(config, host);
+    checkCooldown(config, host);
+    const retryUntil = performance.now() + RETRY_WINDOW_MS;
+    let session = await cancellable(login(config, host), signal, host);
+    const partial = new AbortController();
+    const active = signal ? AbortSignal.any([signal, partial.signal]) : partial.signal;
     const limit = Math.min(50, Math.max(1, query.limit || 20));
     const isbn = cleanIsbn(query.isbn13);
     const text = host.buildSearchText(query).trim();
     const search = async (message) => {
       const activeSession = session;
       // A session refresh must not reset this query's server-error retry budget.
-      const retry = { signal, used: false };
+      const retry = { signal: active, retryUntil, used: false };
       try { return await searchPage(message, limit, query, formats, config, host, activeSession, retry); }
       catch (error) {
         if (error?.failure !== 'unauthorized') throw error;
+        checkSearch(config, host, active);
         session = await login(config, host, { expired: activeSession });
         return searchPage(message, limit, query, formats, config, host, session, retry);
       }
     };
     if (config.settings?.isbnFirst === true) {
-      let releases = isbn ? await search(isbn) : [];
-      if (!releases.length && text && text !== isbn) releases = await search(text);
+      let releases = isbn ? await cancellable(search(isbn), active, host) : [];
+      if (!releases.length && text && text !== isbn) releases = await cancellable(search(text), active, host);
       return mergeReleases([releases], limit);
     }
     const messages = [...new Set([isbn, text].filter(Boolean))];
-    const outcomes = await Promise.allSettled(messages.map(search));
+    // API v1 gives us an abort signal, not the host's remaining time. Once
+    // there are usable books, give the other query a short chance to finish.
+    let timer;
+    let outcomes;
+    try {
+      outcomes = await Promise.allSettled(messages.map(async message => {
+        const books = await cancellable(search(message), active, host);
+        if (books.length && messages.length > 1 && !timer) {
+          timer = setTimeout(() => partial.abort(), PARTIAL_GRACE_MS);
+        }
+        return books;
+      }));
+    } finally {
+      clearTimeout(timer);
+    }
+    if (signal?.aborted) throw host.fail('timeout', 'Z-Library search cancelled');
+    if (partial.signal.aborted) host.logger.warn('[zlib.search] slow query skipped');
     const groups = outcomes.filter((outcome) => outcome.status === 'fulfilled').map((outcome) => outcome.value);
     const failures = outcomes.filter((outcome) => outcome.status === 'rejected');
     const releases = mergeReleases(groups, limit);
@@ -72,6 +99,7 @@ const eapiProvider = {
     if (!formats.length) return { success: false, error: 'Select at least one supported ebook format.' };
     let session;
     try {
+      checkCooldown(config, host);
       session = await login(config, host, { refresh: true });
     } catch (error) {
       return { success: false, error: testFailure('Login', error) };
@@ -154,7 +182,7 @@ export default {
     { key: 'ebookFormats', type: 'string', label: 'Ebook formats', default: FORMATS.join(','), format: 'list', options: FORMATS, minItems: 1 },
     { key: 'languages', type: 'string', label: 'Languages', default: '', format: 'list' },
   ],
-  forget(indexerId) { sessions.delete(indexerId); },
+  forget(indexerId) { sessions.delete(indexerId); cooldowns.delete(indexerId); },
   async search(query, config, host, signal) {
     if (query.mediaKind !== 'ebook') throw host.fail('unsupportedMedium', 'only ebooks are available');
     if (signal?.aborted) return [];
@@ -186,12 +214,13 @@ function testFailure(stage, error) {
       : 'Login succeeded, but the Z-Library search endpoint could not be reached. Check the network or try again later.';
   }
   const status = error?.eapiStatus;
-  if (status === 500) return stage + ' returned HTTP 500 (server error). Try again later.';
+  if (error?.hasRetryAfter && status === 307) return stage + ' was paused by the server. Try again later.';
+  if (TRANSIENT_STATUS.has(status)) return stage + ' returned HTTP ' + status + ' (server error). Try again later.';
   if (Number.isInteger(status) && status >= 100 && status <= 599) {
     return stage + ' returned HTTP ' + status + '. Check the Base URL.';
   }
   if (error?.failure === 'throttled') return stage + ' was rate limited. Try again later.';
-  if (error?.failure === 'timeout') return stage + ' timed out.';
+  if (error?.failure === 'timeout') return stage + ' timed out. Check the network or try again later.';
   if (stage === 'Login' && error?.failure === 'unauthorized') return 'Z-Library EAPI authentication failed';
   return stage + ' failed. Check the Base URL.';
 }
@@ -320,7 +349,9 @@ async function login(config, host, { refresh = false, expired } = {}) {
   const entry = { credential: password, email, baseUrl: config.baseUrl, generation };
   entry.pending = (async () => {
     let responseHeaders;
-    const data = await post(config, host, '/eapi/user/login', { email, password }, null, (headers) => { responseHeaders = headers; });
+    const data = await post(config, host, '/eapi/user/login', { email, password }, null, {
+      inspectHeaders: headers => { responseHeaders = headers; }, entry,
+    });
     const user = data?.user ?? data?.response;
     const cookie = responseHeaders?.getSetCookie?.().join(', ') || responseHeaders?.get('set-cookie') || '';
     const id = String(firstPresent(user?.id, user?.user_id, cookieValue(cookie, 'remix_userid')));
@@ -339,19 +370,71 @@ async function login(config, host, { refresh = false, expired } = {}) {
     delete entry.pending;
   }
 }
+function checkCooldown(config, host) {
+  const cooldown = cooldowns.get(config.id);
+  if (!cooldown) return;
+  if (cooldown.until <= Date.now()) cooldowns.delete(config.id);
+  else if (cooldown.root === eapiUrl(config, '/', host)) {
+    throw host.fail('throttled', 'Z-Library requested a pause. Try again later.');
+  }
+}
+function rememberCooldown(config, url, value) {
+  if (!value) return;
+  const now = Date.now();
+  const delay = /^\d+$/.test(value) ? Number(value) * 1000
+    : /^[A-Za-z]{3}, \d\d [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT$/.test(value) ? Date.parse(value) - now : NaN;
+  if (!(delay > 0)) return;
+  const until = now + Math.min(delay, MAX_COOLDOWN_MS);
+  const previous = cooldowns.get(config.id);
+  const root = new URL('/', url).href;
+  if (previous?.root !== root || previous.until < until) {
+    cooldowns.set(config.id, { root, until });
+  }
+}
+function checkSearch(config, host, signal) {
+  if (signal?.aborted) throw host.fail('timeout', 'Z-Library search cancelled');
+  checkCooldown(config, host);
+}
+// BookOrbit owns in-flight fetches. Stop waiting locally and prevent any
+// follow-up requests, even when the original fetch settles after we return.
+async function cancellable(task, signal, host) {
+  if (!signal) return task;
+  let cancel;
+  const cancelled = new Promise((_, reject) => {
+    cancel = () => reject(host.fail('timeout', 'Z-Library search cancelled'));
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
+  });
+  try { return await Promise.race([task, cancelled]); }
+  finally { signal.removeEventListener('abort', cancel); }
+}
+async function retryDelay(ms, signal, host) {
+  let timer;
+  try {
+    await cancellable(new Promise(resolve => { timer = setTimeout(resolve, ms); }), signal, host);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 async function searchPage(message, limit, query, formats, config, host, session, retry = {}) {
   const languages = list(config.settings?.languages || query.language || '');
   const params = new URLSearchParams({ message, page: '1', limit: String(limit), order: 'relevance' });
   for (const value of languages) params.append('languages[]', languageName(value));
   for (const value of formats) params.append('extensions[]', value);
-  const send = () => post(config, host, '/eapi/book/search', params, session);
+  const send = () => post(config, host, '/eapi/book/search', params, session, { signal: retry.signal });
+  const retryUntil = retry.retryUntil ?? performance.now() + RETRY_WINDOW_MS;
   let data;
   try { data = await send(); }
   catch (error) {
-    if (error?.eapiStatus !== 500 || retry.used || error.hasRetryAfter) throw error;
+    if (!error?.transient || retry.used || error.hasRetryAfter) throw error;
+    checkSearch(config, host, retry.signal);
+    const delay = 350 + Math.floor(Math.random() * 301);
+    if (performance.now() + delay >= retryUntil) throw error;
     retry.used = true;
-    if (!retry.signal?.aborted) await new Promise(resolve => setTimeout(resolve, 500));
-    if (retry.signal?.aborted) throw host.fail('timeout', 'Z-Library search cancelled');
+    const reason = TRANSIENT_STATUS.has(error.eapiStatus) ? 'HTTP ' + error.eapiStatus : 'temporary network failure';
+    host.logger.warn(`[zlib.search] ${reason}; retrying once in ${delay}ms`);
+    await retryDelay(delay, retry.signal, host);
+    if (performance.now() >= retryUntil) throw error;
     // Start with the original headers. Redirect cookies belong only to their own 307 retry.
     data = await send();
   }
@@ -364,41 +447,62 @@ async function searchPage(message, limit, query, formats, config, host, session,
   const origin = new URL(config.baseUrl).origin;
   return data.books.map((book) => normalizeBook(book, formats, origin)).filter(Boolean);
 }
-async function post(config, host, path, params, session, inspectHeaders) {
+async function post(config, host, path, params, session, { inspectHeaders, signal, entry } = {}) {
   const headers = { 'Content-Type': 'application/x-www-form-urlencoded', ...authHeaders(session) };
   let response;
   const url = eapiUrl(config, path, host);
   const request = { method: 'POST', headers, body: new URLSearchParams(params).toString(), redirect: 'manual' };
   try {
     response = path === '/eapi/book/search'
-      ? await fetchWithScopedRetry(host, url, request, 'search', config, session)
+      ? await fetchWithScopedRetry(host, url, request, 'search', config, session, signal)
       : await host.fetch(url, request);
   } catch (error) {
-    if (error?.failure) throw error;
-    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw host.fail('timeout', 'EAPI request timed out');
-    throw host.fail('unreachable', 'EAPI request could not be completed');
+    throw transportFailure(error, host);
   }
-  if (response.status === 401 || response.status === 403) throw host.fail('unauthorized', 'EAPI rejected the request');
-  if (path === '/eapi/user/login' && response.status === 400) throw host.fail('unauthorized', 'EAPI rejected the login');
-  if (response.status === 429) throw host.fail('throttled', 'EAPI is rate limiting requests');
   if (!response.ok) {
-    const error = host.fail('error', `EAPI returned HTTP ${response.status}`);
-    error.eapiStatus = response.status;
-    if (response.status === 500) {
-      error.hasRetryAfter = response.headers.has('retry-after');
-      await response.body?.cancel();
+    const status = response.status;
+    const retryAfter = response.headers.get('retry-after');
+    const current = sessions.get(config.id);
+    if ((status === 307 || status === 429 || TRANSIENT_STATUS.has(status)) &&
+        (session ? current?.generation === session.generation : current === entry)) {
+      rememberCooldown(config, url, retryAfter);
     }
+    if (!response.bodyUsed) void response.body?.cancel().catch(() => {});
+    if (status === 401 || status === 403) throw host.fail('unauthorized', 'EAPI rejected the request');
+    if (path === '/eapi/user/login' && status === 400) throw host.fail('unauthorized', 'EAPI rejected the login');
+    if (status === 429) throw host.fail('throttled', 'EAPI is rate limiting requests');
+    const error = host.fail('error', `EAPI returned HTTP ${status}`);
+    error.eapiStatus = status;
+    error.transient = TRANSIENT_STATUS.has(status);
+    error.hasRetryAfter = retryAfter !== null;
     throw error;
+  }
+  if (signal?.aborted) {
+    void response.body?.cancel().catch(() => {});
+    throw host.fail('timeout', 'Z-Library search cancelled');
   }
   inspectHeaders?.(response.headers);
   try { return await response.json(); }
-  catch { throw host.fail('error', 'EAPI returned invalid JSON'); }
+  catch (error) { throw transportFailure(error, host, true); }
+}
+function transportFailure(error, host, readingBody = false) {
+  if (error?.failure) return error;
+  if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+    return host.fail('timeout', 'EAPI request timed out');
+  }
+  const transient = TRANSIENT_CODE.has(error?.cause?.code ?? error?.code);
+  if (readingBody && !transient) return host.fail('error', 'EAPI returned invalid JSON');
+  const failure = host.fail('unreachable', 'EAPI request could not be completed');
+  failure.transient = transient;
+  return failure;
 }
 // Only retry the original request. Never send credentials to a redirect target.
-async function fetchWithScopedRetry(host, url, request, operation, config, session) {
+async function fetchWithScopedRetry(host, url, request, operation, config, session, signal) {
+  if (operation === 'search') checkSearch(config, host, signal);
   requireCurrent(config, host, session);
   const response = await host.fetch(url, request);
   if (response.status !== 307) return response;
+  if (operation === 'search' && response.headers.has('retry-after')) return response;
   const cookies = redirectCookies(response.headers, url);
   await response.body?.cancel();
   if (!cookies.length) {
@@ -407,6 +511,7 @@ async function fetchWithScopedRetry(host, url, request, operation, config, sessi
   }
   const headers = { ...request.headers, Cookie: [request.headers.Cookie, ...cookies].filter(Boolean).join('; ') };
   requireCurrent(config, host, session);
+  if (operation === 'search') checkSearch(config, host, signal);
   const retry = await host.fetch(url, { ...request, headers });
   if (retry.status === 307) {
     await retry.body?.cancel();
