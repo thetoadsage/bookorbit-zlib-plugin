@@ -87,6 +87,12 @@ Combined mode starts up to two searches, one for ISBN and one for title and auth
 
 File sizes are included when available. The plugin requests a fresh download link when you grab a release.
 
+### Connection errors
+
+If a search returns HTTP 500, the plugin waits half a second and tries that query once more. This includes **Test connection**. If the server sends a `Retry-After` header, the plugin leaves the retry to you. Login and download requests never retry on HTTP 500.
+
+If BookOrbit cannot reach Z-Library, check the mirror address and network connection. An authentication failure means the login was rejected or did not return a usable session.
+
 ### HTTP 307 during search or download
 
 If the EAPI redirects a search or download-link request back to the exact same HTTPS URL and sets an eligible cookie, the plugin retries once. It preserves authentication and the original request body. The extra cookies apply only to that retry.

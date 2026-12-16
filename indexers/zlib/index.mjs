@@ -36,18 +36,20 @@ const mockProvider = {
 };
 
 const eapiProvider = {
-  async search(query, config, host, formats) {
+  async search(query, config, host, formats, signal) {
     let session = await login(config, host);
     const limit = Math.min(50, Math.max(1, query.limit || 20));
     const isbn = cleanIsbn(query.isbn13);
     const text = host.buildSearchText(query).trim();
     const search = async (message) => {
       const activeSession = session;
-      try { return await searchPage(message, limit, query, formats, config, host, activeSession); }
+      // A session refresh must not reset this query's server-error retry budget.
+      const retry = { signal, used: false };
+      try { return await searchPage(message, limit, query, formats, config, host, activeSession, retry); }
       catch (error) {
         if (error?.failure !== 'unauthorized') throw error;
         session = await login(config, host, { expired: activeSession });
-        return searchPage(message, limit, query, formats, config, host, session);
+        return searchPage(message, limit, query, formats, config, host, session, retry);
       }
     };
     if (config.settings?.isbnFirst === true) {
@@ -158,7 +160,7 @@ export default {
     if (signal?.aborted) return [];
     const formats = configuredFormats(config);
     if (formats.length === 0) throw host.fail('unsupportedMedium', 'no supported ebook formats are configured');
-    const releases = await provider(config, host).search(query, config, host, formats);
+    const releases = await provider(config, host).search(query, config, host, formats, signal);
     host.logger.log(`[zlib.search] found=${releases.length}`);
     return releases;
   },
@@ -178,7 +180,13 @@ function configuredFormats(config) {
 }
 function testFailure(stage, error) {
   // Only expose known failure categories or a numeric status, never upstream text.
+  if (error?.failure === 'unreachable') {
+    return stage === 'Login'
+      ? 'Could not reach Z-Library. Check the Base URL and network connection.'
+      : 'Login succeeded, but the Z-Library search endpoint could not be reached. Check the network or try again later.';
+  }
   const status = error?.eapiStatus;
+  if (status === 500) return stage + ' returned HTTP 500 (server error). Try again later.';
   if (Number.isInteger(status) && status >= 100 && status <= 599) {
     return stage + ' returned HTTP ' + status + '. Check the Base URL.';
   }
@@ -331,12 +339,22 @@ async function login(config, host, { refresh = false, expired } = {}) {
     delete entry.pending;
   }
 }
-async function searchPage(message, limit, query, formats, config, host, session) {
+async function searchPage(message, limit, query, formats, config, host, session, retry = {}) {
   const languages = list(config.settings?.languages || query.language || '');
   const params = new URLSearchParams({ message, page: '1', limit: String(limit), order: 'relevance' });
   for (const value of languages) params.append('languages[]', languageName(value));
   for (const value of formats) params.append('extensions[]', value);
-  const data = await post(config, host, '/eapi/book/search', params, session);
+  const send = () => post(config, host, '/eapi/book/search', params, session);
+  let data;
+  try { data = await send(); }
+  catch (error) {
+    if (error?.eapiStatus !== 500 || retry.used || error.hasRetryAfter) throw error;
+    retry.used = true;
+    if (!retry.signal?.aborted) await new Promise(resolve => setTimeout(resolve, 500));
+    if (retry.signal?.aborted) throw host.fail('timeout', 'Z-Library search cancelled');
+    // Start with the original headers. Redirect cookies belong only to their own 307 retry.
+    data = await send();
+  }
   if (data?.success === 0) {
     if (isAuthFailure(data)) throw host.fail('unauthorized', 'EAPI session expired');
     throw host.fail('error', 'EAPI search failed');
@@ -366,6 +384,10 @@ async function post(config, host, path, params, session, inspectHeaders) {
   if (!response.ok) {
     const error = host.fail('error', `EAPI returned HTTP ${response.status}`);
     error.eapiStatus = response.status;
+    if (response.status === 500) {
+      error.hasRetryAfter = response.headers.has('retry-after');
+      await response.body?.cancel();
+    }
     throw error;
   }
   inspectHeaders?.(response.headers);

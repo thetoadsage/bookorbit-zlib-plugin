@@ -273,6 +273,71 @@ for (const profile of [challenge({}, 404), { success: 1, user: { downloads_limit
   const setup = eapiCase([fixture('eapi-empty.json'), profile]);
   assert.deepEqual(await plugin.test(setup.config, setup.testHost), { success: true, indexerName: 'Z-Library' });
 }
+{
+  const failed = challenge({}, 500);
+  const setup = eapiCase([challenge(), failed, challenge(), fixture('eapi-empty.json'), {}]);
+  assert.equal((await plugin.test(setup.config, setup.testHost)).success, true);
+  assert.equal(failed.bodyUsed, true);
+  assert.equal(setup.calls.length, 6, 'login, two searches with scoped redirects, profile');
+  assert.deepEqual(setup.calls[3], setup.calls[1], 'new search drops the previous redirect cookie');
+  assert.deepEqual(setup.calls[4], setup.calls[2]);
+}
+{
+  const setup = eapiCase([challenge({}, 500), fixture('eapi-isbn.json')]);
+  assert.equal((await plugin.search(titleQuery, setup.config, setup.testHost)).length, 1);
+  assert.equal(setup.calls.length, 3);
+  assert.deepEqual(setup.calls[1], setup.calls[2]);
+}
+{
+  const setup = eapiCase([challenge({}, 500), challenge({}, 500)]);
+  const result = await plugin.test(setup.config, setup.testHost);
+  assert.equal(result.success, false);
+  assert.match(result.error, /Login succeeded.*HTTP 500.*Try again later/);
+  assert.equal(setup.calls.length, 3);
+}
+{
+  const setup = eapiCase([challenge({}, 500), challenge({}, 401), challenge({}, 500)]);
+  await assert.rejects(plugin.search(titleQuery, setup.config, setup.testHost), { eapiStatus: 500 });
+  assert.equal(setup.calls.length, 5, 'refresh does not reset the HTTP 500 retry budget');
+}
+{
+  const setup = eapiCase([challenge({ 'retry-after': '60' }, 500)]);
+  await assert.rejects(plugin.search(titleQuery, setup.config, setup.testHost), { eapiStatus: 500 });
+  assert.equal(setup.calls.length, 2, 'never retry ahead of a server cooldown');
+}
+for (const action of ['abort', 'forget']) {
+  const setup = eapiCase([challenge({}, 500)]);
+  const controller = new AbortController();
+  const fetch = setup.testHost.fetch;
+  setup.testHost.fetch = async (url, init) => {
+    const response = await fetch(url, init);
+    if (url.endsWith(searchPath)) setTimeout(() => {
+      if (action === 'abort') controller.abort();
+      else plugin.forget(setup.config.id);
+    }, 10);
+    return response;
+  };
+  await assert.rejects(plugin.search(titleQuery, setup.config, setup.testHost, controller.signal),
+    { failure: action === 'abort' ? 'timeout' : 'unauthorized' });
+  assert.equal(setup.calls.length, 2, 'do not retry a cancelled or forgotten search');
+}
+for (const stage of [loginPath, searchPath]) {
+  const setup = eapiCase([]);
+  const fetch = setup.testHost.fetch;
+  setup.testHost.fetch = (url, init) => {
+    if (!url.endsWith(stage)) return fetch(url, init);
+    throw new TypeError('private network detail', { cause: { code: 'ECONNREFUSED' } });
+  };
+  const result = await plugin.test(setup.config, setup.testHost);
+  assert.equal(result.success, false);
+  assert.match(result.error, stage === loginPath ? /Could not reach Z-Library/ : /Login succeeded.*could not be reached/);
+  assert.doesNotMatch(result.error, /authentication failed|private network detail/);
+}
+{
+  const setup = eapiCase([], {}, {}, 500);
+  assert.match((await plugin.test(setup.config, setup.testHost)).error, /Login returned HTTP 500/);
+  assert.equal(setup.calls.length, 1);
+}
 for (const [reply, expected] of [[challenge({}, 503), /HTTP 503/], [challenge({}), /HTTP 307/],
   [challenge({}, 429), /rate limited/], [{ success: 1 }, /search failed/],
   [{ success: 0, error: 'upstream-private-text' }, /search failed/]]) {
@@ -790,6 +855,11 @@ const selectedRelease = { guid: '101:AbC123', title: 'Bad:/\\ *Title?\n', author
   ]);
   assert.equal(setup.calls.filter((call) => call.url.endsWith('/user/login')).length, 1,
     'search and file resolution share a pending login');
+}
+{
+  const setup = eapiCase([challenge({}, 500)]);
+  await assert.rejects(plugin.resolveFile(selectedRelease, setup.config, setup.testHost), /HTTP 500/);
+  assert.equal(setup.calls.length, 2, 'no HTTP 500 retry on a quota-consuming file request');
 }
 // A late response must not revive a forgotten source or displace its replacement.
 for (const operation of ['search', 'resolve']) {
