@@ -277,12 +277,20 @@ for (const [reply, expected] of [[challenge({}, 503), /HTTP 503/], [challenge({}
   [challenge({}, 429), /rate limited/], [{ success: 1 }, /search failed/],
   [{ success: 0, error: 'upstream-private-text' }, /search failed/]]) {
   const setup = eapiCase([reply]);
+  // BookOrbit prefixes errors with the configured source name.
+  setup.testHost.fail = (kind, message) => host.fail(kind, 'Private source: ' + message);
   const result = await plugin.test(setup.config, setup.testHost);
   assert.equal(result.success, false);
   assert.match(result.error, /^Login succeeded/);
   assert.match(result.error, expected);
-  assert.doesNotMatch(JSON.stringify([result, setup.logs]), /upstream-private-text|fixture-session-key/);
+  assert.doesNotMatch(JSON.stringify([result, setup.logs]), /Private source|upstream-private-text|fixture-session-key/);
   assert.equal(setup.calls.length, 2);
+}
+{
+  const setup = eapiCase([], {}, {}, 502);
+  setup.testHost.fail = (kind, message) => host.fail(kind, 'Private source: ' + message);
+  assert.deepEqual(await plugin.test(setup.config, setup.testHost),
+    { success: false, error: 'Login returned HTTP 502. Check the Base URL.' });
 }
 {
   const setup = eapiCase([]);
@@ -358,7 +366,8 @@ for (const oldFails of [false, true]) {
   setup.config.credential = 'replacement-fixture-password';
   await plugin.search(titleQuery, setup.config, setup.testHost);
   oldLogin.resolve(Response.json(oldFails ? fixture('eapi-auth-failure.json') : fixture('eapi-login.json')));
-  assert.equal((await oldResult)[0].status, oldFails ? 'rejected' : 'fulfilled');
+  assert.equal((await oldResult)[0].status, 'rejected');
+  assert.equal(usedSessions.length, 1, 'a superseded login cannot start a search');
   await plugin.search(titleQuery, setup.config, setup.testHost);
   assert.equal(logins, 2, 'old in-flight credentials cannot overwrite or evict the newer session');
   assert.equal(usedSessions.at(-1), 'new-fixture-session');
@@ -765,6 +774,66 @@ const selectedRelease = { guid: '101:AbC123', title: 'Bad:/\\ *Title?\n', author
   assert.equal(setup.calls.filter((call) => call.url.endsWith('/user/login')).length, 1,
     'search and file resolution share a pending login');
 }
+// A late response must not revive a forgotten source or displace its replacement.
+for (const operation of ['search', 'resolve']) {
+  for (const replacement of ['none', 'same', 'changed']) {
+    const setup = eapiCase([fixture('eapi-empty.json'), fixture('eapi-empty.json')]);
+    const started = deferred();
+    const delayed = deferred();
+    const fetch = setup.testHost.fetch;
+    let oldCalls = 0;
+    const oldHost = { ...setup.testHost, fetch(url, init) {
+      oldCalls++;
+      if (oldCalls === 2) {
+        started.resolve();
+        return delayed.promise;
+      }
+      return fetch(url, init);
+    } };
+    const request = operation === 'search' ? plugin.search(titleQuery, setup.config, oldHost)
+      : plugin.resolveFile(selectedRelease, setup.config, oldHost);
+    await started.promise;
+    plugin.forget(setup.config.id);
+    const current = structuredClone(setup.config);
+    if (replacement === 'changed') {
+      current.baseUrl = 'https://replacement.invalid';
+      current.credential = 'replacement-fixture-password';
+    }
+    if (replacement !== 'none') await plugin.search(titleQuery, current, setup.testHost);
+    delayed.resolve(Response.json({ success: 0 }, { status: 401 }));
+    await assert.rejects(request, { failure: 'unauthorized' });
+    assert.equal(oldCalls, 2, 'no further requests using stale settings');
+    await plugin.search(titleQuery, current, setup.testHost);
+    assert.equal(setup.calls.filter(call => call.url.endsWith(loginPath)).length, 2);
+  }
+}
+for (const reply of [challenge(), fixture('eapi-empty.json')]) {
+  const setup = eapiCase([reply]);
+  const fetch = setup.testHost.fetch;
+  setup.testHost.fetch = async (url, init) => {
+    const response = await fetch(url, init);
+    if (url.endsWith(searchPath)) plugin.forget(setup.config.id);
+    return response;
+  };
+  assert.equal((await plugin.test(setup.config, setup.testHost)).success, false);
+  assert.equal(setup.calls.length, 2, 'no redirect retry or profile lookup after forget');
+}
+{
+  const setup = eapiCase([fixture('eapi-empty.json'), { success: 1, user: { downloads_limit: 10, downloads_today: 3 } }]);
+  const fetch = setup.testHost.fetch;
+  setup.testHost.fetch = async (url, init) => {
+    const response = await fetch(url, init);
+    if (url.endsWith('/user/profile')) plugin.forget(setup.config.id);
+    return response;
+  };
+  assert.equal((await plugin.test(setup.config, setup.testHost)).success, false, 'discard a stale profile result');
+}
+for (const message of ['Your account has unlimited downloads', 'Daily newsletter', 'Check your download quota',
+  'Download limit has not been reached', 'You have not reached your daily download limit', 'File size limit exceeded']) {
+  const setup = eapiCase([{ success: 0, error: 'Session expired', message }, fixture('eapi-file-success.json')]);
+  assert.equal((await plugin.resolveFile(selectedRelease, setup.config, setup.testHost)).format, 'epub');
+  assert.equal(setup.calls.length, 4, 'unrelated text must not block session recovery');
+}
 for (const expiresAgain of [false, true]) {
   const expired = { success: 0, error: 'session expired' };
   const setup = eapiCase([expired, expiresAgain ? expired : fixture('eapi-file-success.json')]);
@@ -778,7 +847,8 @@ for (const expiresAgain of [false, true]) {
     'HTTP 200 body-level file expiry retries once and stops if the renewed session also fails');
 }
 for (const refusal of [{ error: 'daily download quota reached' }, { message: 'Too many downloads' },
-  { message: 'Daily allowance exhausted' },
+  { message: 'Daily allowance exhausted' }, { error: 'You have reached your daily download limit.' },
+  { message: 'Download quota has been exceeded' }, { error: 'DOWNLOAD_LIMIT_REACHED' }, { error: 'Quota exceeded' },
   { error: 'session expired', message: 'DOWNLOAD_LIMIT' }]) {
   const setup = eapiCase([{ success: 0, ...refusal }]);
   await assert.rejects(plugin.resolveFile(selectedRelease, setup.config, setup.testHost),

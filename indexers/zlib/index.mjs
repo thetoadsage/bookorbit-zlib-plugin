@@ -46,8 +46,7 @@ const eapiProvider = {
       try { return await searchPage(message, limit, query, formats, config, host, activeSession); }
       catch (error) {
         if (error?.failure !== 'unauthorized') throw error;
-        invalidateSession(config, activeSession);
-        session = await login(config, host);
+        session = await login(config, host, { expired: activeSession });
         return searchPage(message, limit, query, formats, config, host, session);
       }
     };
@@ -71,18 +70,19 @@ const eapiProvider = {
     if (!formats.length) return { success: false, error: 'Select at least one supported ebook format.' };
     let session;
     try {
-      session = await login(config, host, true);
+      session = await login(config, host, { refresh: true });
     } catch (error) {
       return { success: false, error: testFailure('Login', error) };
     }
     try {
       await searchPage('Pride and Prejudice', 1, {}, formats, config, host, session);
+      const allowance = session.allowance || await profileAllowance(config, host, session);
+      requireCurrent(config, host, session);
+      return { success: true, indexerName: 'Z-Library' + allowance };
     } catch (error) {
       if (error?.failure === 'unauthorized') invalidateSession(config, session);
       return { success: false, error: testFailure('Login succeeded, but Z-Library search', error) };
     }
-    const allowance = session.allowance || await profileAllowance(config, host, session);
-    return { success: true, indexerName: 'Z-Library' + allowance };
   },
   async resolveFile(release, config, host) {
     const match = /^(\d+):([A-Za-z0-9]+)$/.exec(release?.guid ?? '');
@@ -93,8 +93,7 @@ const eapiProvider = {
     try { data = await getFileResponse(config, host, path, session); }
     catch (error) {
       if (error?.failure !== 'unauthorized') throw error;
-      invalidateSession(config, session);
-      session = await login(config, host);
+      session = await login(config, host, { expired: session });
       data = await getFileResponse(config, host, path, session);
     }
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
@@ -179,8 +178,10 @@ function configuredFormats(config) {
 }
 function testFailure(stage, error) {
   // Only expose known failure categories or a numeric status, never upstream text.
-  const status = /^EAPI returned HTTP (\d{3})$/.exec(error?.message)?.[1];
-  if (status) return stage + ' returned HTTP ' + status + '. Check the Base URL.';
+  const status = error?.eapiStatus;
+  if (Number.isInteger(status) && status >= 100 && status <= 599) {
+    return stage + ' returned HTTP ' + status + '. Check the Base URL.';
+  }
   if (error?.failure === 'throttled') return stage + ' was rate limited. Try again later.';
   if (error?.failure === 'timeout') return stage + ' timed out.';
   if (stage === 'Login' && error?.failure === 'unauthorized') return 'Z-Library EAPI authentication failed';
@@ -199,6 +200,7 @@ function dailyAllowance(user) {
 async function profileAllowance(config, host, session) {
   // Optional metadata. A mirror without a profile endpoint can still search.
   try {
+    requireCurrent(config, host, session);
     const response = await host.fetch(eapiUrl(config, '/eapi/user/profile', host), {
       method: 'GET', headers: authHeaders(session), redirect: 'manual',
     });
@@ -286,15 +288,28 @@ function eapiUrl(config, path, host) {
     return new URL(path, base).href;
   } catch { throw host.fail('error', 'EAPI requires a valid HTTPS base URL'); }
 }
-async function login(config, host, refresh = false) {
+// Keep a generation across ordinary refreshes. Forget or a settings change ends it,
+// even if the operator immediately saves the same values again.
+function requireCurrent(config, host, session) {
+  if (sessions.get(config.id)?.generation !== session.generation) {
+    throw host.fail('unauthorized', 'Z-Library session is no longer current');
+  }
+}
+async function login(config, host, { refresh = false, expired } = {}) {
   const email = String(config.settings?.email ?? '').trim();
   const password = config.credential;
   if (!email || !password) throw host.fail('unauthorized', 'EAPI email and password are required');
   const key = config.id;
   const cached = sessions.get(key);
-  if (cached?.credential === password && cached.email === email && cached.baseUrl === config.baseUrl &&
-      (cached.pending || !refresh)) return cached.pending ?? cached.session;
-  const entry = { credential: password, email, baseUrl: config.baseUrl };
+  const sameConfig = cached?.credential === password && cached.email === email && cached.baseUrl === config.baseUrl;
+  if (expired) {
+    requireCurrent(config, host, expired);
+    if (!sameConfig) throw host.fail('unauthorized', 'Z-Library settings changed');
+    refresh = cached.session === expired;
+  }
+  if (sameConfig && (cached.pending || !refresh)) return cached.pending ?? cached.session;
+  const generation = sameConfig ? cached.generation : Symbol();
+  const entry = { credential: password, email, baseUrl: config.baseUrl, generation };
   entry.pending = (async () => {
     let responseHeaders;
     const data = await post(config, host, '/eapi/user/login', { email, password }, null, (headers) => { responseHeaders = headers; });
@@ -303,7 +318,7 @@ async function login(config, host, refresh = false) {
     const id = String(firstPresent(user?.id, user?.user_id, cookieValue(cookie, 'remix_userid')));
     const userkey = String(firstPresent(user?.remix_userkey, user?.user_key, cookieValue(cookie, 'remix_userkey')));
     if (data?.success === 0 || !id || !userkey) throw host.fail('unauthorized', 'EAPI authentication failed');
-    return { id, userkey, allowance: dailyAllowance(user) };
+    return { id, userkey, generation, allowance: dailyAllowance(user) };
   })();
   sessions.set(key, entry); // Share authentication without caching failed attempts.
   try {
@@ -327,6 +342,7 @@ async function searchPage(message, limit, query, formats, config, host, session)
     throw host.fail('error', 'EAPI search failed');
   }
   if (!Array.isArray(data?.books)) throw host.fail('error', 'EAPI search response has no books array');
+  requireCurrent(config, host, session);
   const origin = new URL(config.baseUrl).origin;
   return data.books.map((book) => normalizeBook(book, formats, origin)).filter(Boolean);
 }
@@ -337,7 +353,7 @@ async function post(config, host, path, params, session, inspectHeaders) {
   const request = { method: 'POST', headers, body: new URLSearchParams(params).toString(), redirect: 'manual' };
   try {
     response = path === '/eapi/book/search'
-      ? await fetchWithScopedRetry(host, url, request, 'search')
+      ? await fetchWithScopedRetry(host, url, request, 'search', config, session)
       : await host.fetch(url, request);
   } catch (error) {
     if (error?.failure) throw error;
@@ -347,13 +363,18 @@ async function post(config, host, path, params, session, inspectHeaders) {
   if (response.status === 401 || response.status === 403) throw host.fail('unauthorized', 'EAPI rejected the request');
   if (path === '/eapi/user/login' && response.status === 400) throw host.fail('unauthorized', 'EAPI rejected the login');
   if (response.status === 429) throw host.fail('throttled', 'EAPI is rate limiting requests');
-  if (!response.ok) throw host.fail('error', `EAPI returned HTTP ${response.status}`);
+  if (!response.ok) {
+    const error = host.fail('error', `EAPI returned HTTP ${response.status}`);
+    error.eapiStatus = response.status;
+    throw error;
+  }
   inspectHeaders?.(response.headers);
   try { return await response.json(); }
   catch { throw host.fail('error', 'EAPI returned invalid JSON'); }
 }
 // Only retry the original request. Never send credentials to a redirect target.
-async function fetchWithScopedRetry(host, url, request, operation) {
+async function fetchWithScopedRetry(host, url, request, operation, config, session) {
+  requireCurrent(config, host, session);
   const response = await host.fetch(url, request);
   if (response.status !== 307) return response;
   const cookies = redirectCookies(response.headers, url);
@@ -363,6 +384,7 @@ async function fetchWithScopedRetry(host, url, request, operation) {
     return response;
   }
   const headers = { ...request.headers, Cookie: [request.headers.Cookie, ...cookies].filter(Boolean).join('; ') };
+  requireCurrent(config, host, session);
   const retry = await host.fetch(url, { ...request, headers });
   if (retry.status === 307) {
     await retry.body?.cancel();
@@ -440,12 +462,22 @@ function authHeaders(session) {
   }
   return headers;
 }
+function downloadQuotaReached(value) {
+  if (typeof value !== 'string') return false;
+  const text = value.toLowerCase().replace(/[\s_-]+/g, ' ').trim();
+  if (/\b(?:not|never|haven't|hasn't) (?:yet )?(?:reached|exceeded|exhausted)\b/.test(text)) return false;
+  return /\btoo many downloads\b/.test(text) ||
+    /^quota (?:exceeded|exhausted|reached)[.!]?$/.test(text) ||
+    /^(?:daily )?download (?:limit|quota)$/.test(text) ||
+    /\b(?:daily (?:download )?|download )(?:limit|quota|allowance) (?:has been |is )?(?:reached|exceeded|exhausted)\b/.test(text) ||
+    /\b(?:reached|exceeded|exhausted) (?:your |the )?(?:daily (?:download )?|download )(?:limit|quota|allowance)\b/.test(text);
+}
 async function getFileResponse(config, host, path, session) {
   let response;
   try {
     response = await fetchWithScopedRetry(host, eapiUrl(config, path, host), {
       method: 'GET', headers: authHeaders(session), redirect: 'manual',
-    }, 'resolve');
+    }, 'resolve', config, session);
   } catch (error) {
     if (error?.failure) throw error;
     if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw host.fail('timeout', 'Z-Library file request timed out');
@@ -458,9 +490,10 @@ async function getFileResponse(config, host, path, session) {
   let data;
   try { data = await response.json(); }
   catch { throw host.fail('error', 'unexpected file-resolution response'); }
+  requireCurrent(config, host, session);
   if (data?.success === 0) {
     // Check quota before expiry so a quota refusal never spends another request.
-    if ([data.error, data.message].some((value) => /quota|limit|daily|too[\s_-]+many[\s_-]+downloads/i.test(value))) {
+    if ([data.error, data.message].some(downloadQuotaReached)) {
       throw host.fail('throttled', 'Z-Library download limit reached');
     }
     if (isAuthFailure(data)) throw host.fail('unauthorized', 'Z-Library session expired');
