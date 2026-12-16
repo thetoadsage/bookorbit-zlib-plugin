@@ -16,7 +16,7 @@ assert.equal(plugin.apiVersion, 1);
 assert.equal(plugin.type, 'zlib');
 assert.match(plugin.version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
 assert.equal(plugin.label, 'Z-Library');
-assert.equal(plugin.defaultBaseUrl, 'https://z-lib.gd');
+assert.equal(plugin.defaultBaseUrl, 'https://z-lib.sk');
 assert.equal(plugin.settingsFields.find((field) => field.key === 'provider').default, 'eapi');
 assert.equal(plugin.requiresCredential, true);
 assert.deepEqual(plugin.mediaKinds, ['ebook']);

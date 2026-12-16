@@ -28,12 +28,14 @@ Requires a Z-Library account. The plugin uses the unofficial EAPI, which may cha
 
 In the **Add indexer** form for **Z-Library**, fill in the following fields.
 
-3. Use `https://z-lib.gd` for **Base URL** or choose another [Z-Library mirror](#z-library-mirrors).
+3. Keep the default **Base URL** (`https://z-lib.sk`) or choose another [Z-Library mirror](#z-library-mirrors).
 4. Enter your **Z-Library password** in **API key**. You don’t need a separate API key.
 5. Under **Access**, leave **Provider (mock or eapi)** set to `eapi` for live searches.
 
 <details>
 <summary>Show screenshot for steps 3–5</summary>
+
+The screenshot shows the previous default, `https://z-lib.gd`. New sources use `https://z-lib.sk`.
 
 ![Steps 3–5. Base URL and API key under Connection, then Provider under Access](docs/setup/connection.png)
 
@@ -55,11 +57,11 @@ Select **Test connection** on the saved source to verify login and run a one-res
 
 You can use any trusted Z-Library mirror that supports EAPI over HTTPS. Enter just the base address, without `/eapi` or a login path.
 
-- `https://z-lib.gd` (default)
-- `https://z-lib.sk`
+- `https://z-lib.sk` (default)
+- `https://z-lib.gd`
 - `https://z-library.sk`
 
-Mirror availability varies by region. If a mirror is unreachable, change **Base URL**, select **Save**, then run **Test connection** again. Verify the domain before using it because the plugin sends your login details to that address.
+Updating the plugin leaves your saved **Base URL** unchanged. Mirror availability varies by region. If a mirror is unreachable, change **Base URL**, select **Save**, then run **Test connection** again. Verify the domain before using it because the plugin sends your login details to that address.
 
 Click a linked title to review the book before downloading. Titles are linked only when Z-Library supplies a valid book page on your configured mirror.
 
@@ -68,7 +70,7 @@ Click a linked title to review the book before downloading. Titles are linked on
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | Provider | `eapi` | Use `mock` for offline testing. |
-| Base URL | `https://z-lib.gd` | HTTPS address of the EAPI service. |
+| Base URL | `https://z-lib.sk` | HTTPS address of the EAPI service. |
 | ISBN-first search | Off | Skip title/author searching when the ISBN returns usable results. |
 | Ebook formats | `epub,azw3,mobi,pdf` | Formats to search for; select at least one. |
 | Languages | Empty | Language names or codes. Overrides the request's language when set. |

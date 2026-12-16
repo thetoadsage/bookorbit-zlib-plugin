@@ -145,7 +145,7 @@ export default {
   supportsIsbnSearch: true,
   usesCategories: false,
   seedsBack: false,
-  defaultBaseUrl: 'https://z-lib.gd',
+  defaultBaseUrl: 'https://z-lib.sk',
   baseUrlHint: 'EAPI uses this HTTPS base URL. Mock mode works offline.',
   settingsFields: [
     { key: 'provider', type: 'string', label: 'Provider (mock or eapi)', default: 'eapi' },
