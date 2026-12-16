@@ -6,6 +6,14 @@ Search Z-Library by ISBN, title, and author, then download ebooks in **EPUB, AZW
 
 Requires a Z-Library account. The plugin uses the unofficial EAPI, which may change. BookOrbit manages credentials and downloads; the plugin keeps sessions in memory and does not log credentials or resolved download links.
 
+## Responsible use and disclaimer
+
+**You are responsible for how you use this plugin.** Only access, download, or share material you have the legal right to use in that way. Follow applicable copyright laws and the terms of any services you use. A book appearing in search results does not give you permission to download or distribute it.
+
+Z-Library and its mirrors are third-party services. This plugin does not verify the safety or legality of their content. Use the plugin at your own risk.
+
+To the fullest extent permitted by law, the authors and contributors provide this plugin **as is, without warranty of any kind**, and disclaim liability for claims, losses, or damages arising from your use or misuse of the plugin or third-party services, including copyright claims, account restrictions, and data loss.
+
 ## Installation guide
 
 [**Download index.mjs**](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases/latest/download/index.mjs) from the latest release. Skip the source code archives. The version shown in the screenshots may differ from yours.
