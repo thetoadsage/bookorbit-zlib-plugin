@@ -6,6 +6,14 @@ Search Z-Library by ISBN, title, and author, then download ebooks in **EPUB, AZW
 
 Requires a Z-Library account. The plugin uses the unofficial EAPI, which may change. BookOrbit manages credentials and downloads; the plugin keeps sessions in memory and does not log credentials or resolved download links.
 
+## Responsible use and disclaimer
+
+**You are responsible for how you use this plugin.** Only access, download, or share material you have the legal right to use in that way. Follow applicable copyright laws and the terms of any services you use. A book appearing in search results does not give you permission to download or distribute it.
+
+Z-Library and its mirrors are third-party services. This plugin does not verify the safety or legality of their content. Use the plugin at your own risk.
+
+To the fullest extent permitted by law, the authors and contributors provide this plugin **as is, without warranty of any kind**, and disclaim liability for claims, losses, or damages arising from your use or misuse of the plugin or third-party services, including copyright claims, account restrictions, and data loss.
+
 ## Installation guide
 
 [**Download index.mjs**](https://github.com/thetoadsage/bookorbit-zlib-plugin/releases/latest/download/index.mjs) from the latest release. Skip the source code archives. The version shown in the screenshots may differ from yours.
@@ -91,7 +99,11 @@ File sizes are included when available. The plugin requests a fresh download lin
 
 ### Connection errors
 
-If a search returns HTTP 500, the plugin waits half a second and tries that query once more. This includes **Test connection**. If the server sends a `Retry-After` header, the plugin leaves the retry to you. Login and download requests never retry on HTTP 500.
+Search and **Test connection** retry a failed search query once for HTTP 500, 502, 503 or 504 and temporary network errors such as connection resets. The plugin waits 350–650 ms and starts the retry only within the first eight seconds of the search. Login and download requests get no automatic network retries.
+
+The plugin skips retries on HTTP 429. A `Retry-After` header also prevents immediate retries on the server errors above and on HTTP 307 during search. A valid delay in seconds or an HTTP date pauses new searches and connection tests for that source and mirror in memory for up to one hour. Other sources remain available.
+
+When either the ISBN or title and author query finds books, the plugin waits up to 1.5 seconds for the other query before returning the available results. BookOrbit's own deadline can end the search earlier. If one query fails and the other finds nothing, the plugin reports the failure.
 
 If BookOrbit cannot reach Z-Library, check the mirror address and network connection. An authentication failure means the login was rejected or did not return a usable session.
 

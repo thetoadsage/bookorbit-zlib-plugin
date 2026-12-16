@@ -321,6 +321,158 @@ for (const action of ['abort', 'forget']) {
     { failure: action === 'abort' ? 'timeout' : 'unauthorized' });
   assert.equal(setup.calls.length, 2, 'do not retry a cancelled or forgotten search');
 }
+// Transient failures share one retry across status codes, redirects and renewal.
+for (const status of [502, 503, 504]) {
+  const failed = challenge({}, status);
+  const setup = eapiCase([failed, fixture('eapi-isbn.json')]);
+  assert.equal((await plugin.search(titleQuery, setup.config, setup.testHost)).length, 1);
+  assert.equal(failed.bodyUsed, true);
+  assert.deepEqual(setup.calls[1], setup.calls[2]);
+  const delay = Number(setup.logs[0].match(/retrying once in (\d+)ms/)[1]);
+  assert.ok(delay >= 350 && delay <= 650);
+}
+for (const code of ['ECONNRESET', 'UND_ERR_SOCKET', 'EAI_AGAIN', 'EACCES', 'ENOTFOUND', 'CERT_HAS_EXPIRED']) {
+  const setup = eapiCase([fixture('eapi-isbn.json')]);
+  const fetch = setup.testHost.fetch;
+  let attempts = 0;
+  setup.testHost.fetch = async (url, init) => {
+    if (url.endsWith(searchPath) && ++attempts === 1) {
+      const error = new TypeError('private transport detail', { cause: { code } });
+      if (code === 'UND_ERR_SOCKET') {
+        return new Response(new ReadableStream({ start(controller) { controller.error(error); } }));
+      }
+      throw error;
+    }
+    return fetch(url, init);
+  };
+  const pending = plugin.search(titleQuery, setup.config, setup.testHost);
+  if (['ECONNRESET', 'UND_ERR_SOCKET', 'EAI_AGAIN'].includes(code)) {
+    assert.equal((await pending).length, 1);
+    assert.equal(attempts, 2);
+  } else {
+    await assert.rejects(pending, { failure: 'unreachable', message: 'EAPI request could not be completed' });
+    assert.equal(attempts, 1);
+  }
+  assert.doesNotMatch(JSON.stringify(setup.logs), /private|fixture|Prejudice|example.invalid/);
+}
+{
+  const setup = eapiCase([challenge({}, 502), challenge({}, 401), challenge({}, 504)]);
+  await assert.rejects(plugin.search(titleQuery, setup.config, setup.testHost), { eapiStatus: 504 });
+  assert.equal(setup.calls.length, 5);
+}
+{
+  const setup = eapiCase([challenge({}, 503)]);
+  const fetch = setup.testHost.fetch;
+  const now = performance.now;
+  let elapsed = 0;
+  try {
+    performance.now = () => elapsed;
+    setup.testHost.fetch = (url, init) => {
+      if (url.endsWith(searchPath)) elapsed = 7900;
+      return fetch(url, init);
+    };
+    await assert.rejects(plugin.search(titleQuery, setup.config, setup.testHost), { eapiStatus: 503 });
+    assert.equal(setup.calls.length, 2, 'skip retries when the backoff would exceed the window');
+  } finally {
+    performance.now = now;
+  }
+}
+for (const status of [429, 503]) {
+  const now = Date.now;
+  let clock = now();
+  const header = status === 429 ? '60' : new Date(clock + 60000).toUTCString();
+  const setup = eapiCase([challenge({ 'retry-after': header }, status), fixture('eapi-empty.json')]);
+  const search = () => plugin.search(titleQuery, setup.config, setup.testHost);
+  try {
+    Date.now = () => clock;
+    await assert.rejects(search(), status === 429 ? { failure: 'throttled' } : { eapiStatus: status });
+    await assert.rejects(search(), { failure: 'throttled' });
+    assert.match((await plugin.test(setup.config, setup.testHost)).error, /rate limited/);
+    assert.equal(setup.calls.length, 2, 'cooldown prevents even a new login');
+    const other = eapiCase([fixture('eapi-empty.json')]);
+    assert.deepEqual(await plugin.search(titleQuery, other.config, other.testHost), []);
+    clock += 61000;
+    assert.deepEqual(await search(), []);
+  } finally {
+    Date.now = now;
+  }
+}
+{
+  const redirect = challenge();
+  redirect.headers.set('retry-after', '60');
+  const setup = eapiCase([redirect, fixture('eapi-empty.json')]);
+  const search = () => plugin.search(titleQuery, setup.config, setup.testHost);
+  await assert.rejects(search(), { eapiStatus: 307 });
+  setup.config.baseUrl += '/';
+  await assert.rejects(search(), { failure: 'throttled' });
+  assert.equal(setup.calls.length, 2, 'a redirect cannot bypass Retry-After');
+  setup.config.baseUrl = 'https://other.invalid';
+  assert.deepEqual(await search(), [], 'changing mirrors isolates cooldowns');
+}
+{
+  const setup = eapiCase([challenge({}, 502), challenge({ 'retry-after': '60' }, 429)]);
+  const search = () => plugin.search(titleQuery, setup.config, setup.testHost);
+  const scheduled = deferred();
+  setup.testHost.logger.warn = () => scheduled.resolve();
+  const first = search();
+  await scheduled.promise;
+  await assert.rejects(search(), { failure: 'throttled' });
+  await assert.rejects(first, { failure: 'throttled' });
+  assert.equal(setup.calls.length, 3, 'a concurrent rate limit blocks an already scheduled retry');
+}
+for (const header of ['invalid', '0', '99999999999999999999999']) {
+  const setup = eapiCase([challenge({ 'retry-after': header }, 502), fixture('eapi-empty.json')]);
+  const search = () => plugin.search(titleQuery, setup.config, setup.testHost);
+  await assert.rejects(search(), { eapiStatus: 502 });
+  assert.equal(setup.calls.length, 2);
+  if (header.startsWith('9')) {
+    await assert.rejects(search(), { failure: 'throttled' });
+    plugin.forget(setup.config.id);
+  }
+  assert.deepEqual(await search(), []);
+}
+{
+  const setup = eapiCase([], {}, { 'retry-after': '60' }, 429);
+  const search = () => plugin.search(titleQuery, setup.config, setup.testHost);
+  await assert.rejects(search(), { failure: 'throttled' });
+  await assert.rejects(search(), { failure: 'throttled' });
+  assert.equal(setup.calls.length, 1);
+}
+{
+  const setup = eapiCase([challenge({}, 504)]);
+  const controller = new AbortController();
+  const scheduled = deferred();
+  setup.testHost.logger.warn = () => scheduled.resolve();
+  const pending = plugin.search(titleQuery, setup.config, setup.testHost, controller.signal);
+  await scheduled.promise;
+  controller.abort();
+  let timer;
+  try {
+    await Promise.race([assert.rejects(pending, { failure: 'timeout' }), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('cancellation waited for backoff')), 200);
+    })]);
+  } finally { clearTimeout(timer); }
+  assert.equal(setup.calls.length, 2);
+}
+await Promise.all([401, 307, 503].map(async status => {
+  const setup = eapiCase([fixture('eapi-isbn.json')]);
+  const fetch = setup.testHost.fetch;
+  const late = deferred();
+  let attempts = 0;
+  setup.testHost.fetch = (url, init) => {
+    if (url.endsWith(searchPath) && ++attempts === (status === 307 ? 1 : 2)) return late.promise;
+    return fetch(url, init);
+  };
+  const query = { ...titleQuery, isbn13: '9780141439518' };
+  const results = await plugin.search(query, setup.config, setup.testHost, AbortSignal.timeout(4000));
+  assert.equal(results.length, 1);
+  assert.ok(setup.logs.includes('[zlib.search] slow query skipped'));
+  late.resolve(challenge(undefined, status));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(attempts, 2, 'late responses cannot redirect or retry');
+  assert.equal(setup.calls.filter(call => call.url.endsWith(loginPath)).length, 1);
+  assert.doesNotMatch(JSON.stringify(setup.logs), /retrying|fixture|Prejudice/);
+}));
 for (const stage of [loginPath, searchPath]) {
   const setup = eapiCase([]);
   const fetch = setup.testHost.fetch;
@@ -338,7 +490,7 @@ for (const stage of [loginPath, searchPath]) {
   assert.match((await plugin.test(setup.config, setup.testHost)).error, /Login returned HTTP 500/);
   assert.equal(setup.calls.length, 1);
 }
-for (const [reply, expected] of [[challenge({}, 503), /HTTP 503/], [challenge({}), /HTTP 307/],
+for (const [reply, expected] of [[challenge({ 'retry-after': '60' }, 503), /HTTP 503/], [challenge({}), /HTTP 307/],
   [challenge({}, 429), /rate limited/], [{ success: 1 }, /search failed/],
   [{ success: 0, error: 'upstream-private-text' }, /search failed/]]) {
   const setup = eapiCase([reply]);
@@ -355,7 +507,7 @@ for (const [reply, expected] of [[challenge({}, 503), /HTTP 503/], [challenge({}
   const setup = eapiCase([], {}, {}, 502);
   setup.testHost.fail = (kind, message) => host.fail(kind, 'Private source: ' + message);
   assert.deepEqual(await plugin.test(setup.config, setup.testHost),
-    { success: false, error: 'Login returned HTTP 502. Check the Base URL.' });
+    { success: false, error: 'Login returned HTTP 502 (server error). Try again later.' });
 }
 {
   const setup = eapiCase([]);
@@ -848,7 +1000,14 @@ for (const input of [null, '', 'zzz', 'not_a_code', 'unknown language']) {
 }
 const selectedRelease = { guid: '101:AbC123', title: 'Bad:/\\ *Title?\n', author: 'A|B<>', format: 'pdf', sizeBytes: 123456 };
 {
-  const setup = eapiCase([fixture('eapi-empty.json'), fixture('eapi-file-success.json')]);
+  // Concurrent consumers of a shared login may resume in either order.
+  const setup = eapiCase([fixture('eapi-empty.json')]);
+  const fetch = setup.testHost.fetch;
+  setup.testHost.fetch = (url, init) => {
+    if (!url.endsWith('/file')) return fetch(url, init);
+    setup.calls.push({ url, ...init });
+    return Response.json(fixture('eapi-file-success.json'));
+  };
   await Promise.all([
     plugin.search(titleQuery, setup.config, setup.testHost),
     plugin.resolveFile(selectedRelease, setup.config, setup.testHost),
@@ -856,10 +1015,10 @@ const selectedRelease = { guid: '101:AbC123', title: 'Bad:/\\ *Title?\n', author
   assert.equal(setup.calls.filter((call) => call.url.endsWith('/user/login')).length, 1,
     'search and file resolution share a pending login');
 }
-{
-  const setup = eapiCase([challenge({}, 500)]);
-  await assert.rejects(plugin.resolveFile(selectedRelease, setup.config, setup.testHost), /HTTP 500/);
-  assert.equal(setup.calls.length, 2, 'no HTTP 500 retry on a quota-consuming file request');
+for (const status of [500, 502, 503, 504]) {
+  const setup = eapiCase([challenge({}, status)]);
+  await assert.rejects(plugin.resolveFile(selectedRelease, setup.config, setup.testHost), new RegExp('HTTP ' + status));
+  assert.equal(setup.calls.length, 2, 'no network retry on a quota-consuming file request');
 }
 // A late response must not revive a forgotten source or displace its replacement.
 for (const operation of ['search', 'resolve']) {
@@ -1051,11 +1210,18 @@ for (const [status, failure] of [[401, 'unauthorized'], [404, 'error'], [429, 't
   assert.equal(setup.calls.length, 0, 'invalid ID or hash refused before login');
 }
 {
-  const setup = eapiCase([]);
-  const originalFetch = setup.testHost.fetch;
-  setup.testHost.fetch = (url, init) => url.endsWith('/file')
-    ? Promise.reject(new Error('network reset')) : originalFetch(url, init);
-  await assert.rejects(plugin.resolveFile(selectedRelease, setup.config, setup.testHost), { failure: 'unreachable' });
+  for (const path of [loginPath, '/file']) {
+    const setup = eapiCase([]);
+    const originalFetch = setup.testHost.fetch;
+    let attempts = 0;
+    setup.testHost.fetch = (url, init) => {
+      if (!url.endsWith(path)) return originalFetch(url, init);
+      attempts++;
+      throw Object.assign(new Error('network reset'), { code: 'ECONNRESET' });
+    };
+    await assert.rejects(plugin.resolveFile(selectedRelease, setup.config, setup.testHost), { failure: 'unreachable' });
+    assert.equal(attempts, 1);
+  }
 }
 {
   const setup = eapiCase([]);
