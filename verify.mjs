@@ -308,7 +308,7 @@ for (const [reply, expected] of [[challenge({}, 503), /HTTP 503/], [challenge({}
 }
 {
   const books = [1, '1', true, '0', false, 0].map((deleted, i) => ({
-    ...fixture('eapi-isbn.json').books[0], id: i + 1, deleted,
+    ...fixture('eapi-isbn.json').books[0], id: i + 1, deleted, href: '/book/4/AbC123',
     filesize: ['0', '0', '0', ' 1234 ', '0', '1.2'][i], filesizeString: '2 KB',
   }));
   const setup = eapiCase([{ success: 1, books }]);
@@ -316,6 +316,23 @@ for (const [reply, expected] of [[challenge({}, 503), /HTTP 503/], [challenge({}
   const rows = await plugin.search(titleQuery, setup.config, setup.testHost);
   assert.deepEqual(rows.map(row => row.sizeBytes), [1234, 0, 2000]);
   assert.equal(rows[0].infoUrl, 'https://mirror.invalid:8443/book/4/AbC123');
+}
+{
+  const page = '/book/Az19BcDx02/pride-and-prejudice.html';
+  const origin = 'https://example.invalid';
+  const hrefs = [origin + page, '/book/101/AbC123/édition.html', '/book/opaque/%E6%9B%B8.html',
+    undefined, '', '/', '//other.invalid' + page, 'https://other.invalid' + page, 'https://user@example.invalid' + page,
+    page + '?token=private', page + '#private', '/book/abc/a%2Fb.html', '/book/abc/%ZZ.html',
+    '/book/abc/a%252Fb.html', '/book/abc/../../profile', '/book/abc/file', '/eapi/book/101/AbC123/file'];
+  const books = hrefs.map((href, i) => ({ ...fixture('eapi-isbn.json').books[0], id: 101 + i, href }));
+  const setup = eapiCase([{ success: 1, books }]);
+  const rows = await plugin.search({ ...titleQuery, limit: 50 }, setup.config, setup.testHost);
+  assert.equal(rows.length, books.length);
+  assert.equal(rows[0].guid, '101:AbC123');
+  assert.equal(rows[0].infoUrl, origin + page);
+  assert.equal(rows[1].infoUrl, origin + '/book/101/AbC123/%C3%A9dition.html');
+  assert.equal(rows[2].infoUrl, origin + hrefs[2]);
+  assert.ok(rows.slice(3).every(row => !('infoUrl' in row)), 'never guess a page or expose unsafe links');
 }
 {
   const setup = eapiCase(Array.from({ length: 9 }, () => fixture('eapi-empty.json')));
@@ -407,7 +424,7 @@ for (const oldFails of [false, true]) {
   const results = await plugin.search({ ...titleQuery, isbn13: '9780141439518' }, setup.config, setup.testHost);
   assert.equal(results.length, 1, 'ISBN result');
   assert.deepEqual(results[0], {
-    guid: '101:AbC123', infoUrl: 'https://example.invalid/book/101/AbC123', title: 'Pride and Prejudice', bookTitle: 'Pride and Prejudice',
+    guid: '101:AbC123', title: 'Pride and Prejudice', bookTitle: 'Pride and Prejudice',
     format: 'epub', sizeBytes: 1500000, seeders: null, leechers: null,
     primaryFileCount: 1, author: 'Jane Austen', isbn: '9780141439518', language: 'en',
   });

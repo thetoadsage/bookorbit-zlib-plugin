@@ -61,7 +61,7 @@ You can use any trusted Z-Library mirror that supports EAPI over HTTPS. Enter ju
 
 Mirror availability varies by region. If a mirror is unreachable, change **Base URL**, select **Save**, then run **Test connection** again. Verify the domain before using it because the plugin sends your login details to that address.
 
-Book information links open the title on your configured mirror so you can review it before downloading.
+Click a linked title to review the book before downloading. Titles are linked only when Z-Library supplies a valid book page on your configured mirror.
 
 ## Settings
 

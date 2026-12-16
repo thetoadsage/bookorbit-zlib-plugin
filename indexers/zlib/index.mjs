@@ -528,6 +528,18 @@ function fileName(title, author, format) {
   const name = stem.replace(/[.\s]+$/g, '') || 'book';
   return `${name}.${format}`;
 }
+// The public page identifier can differ from the ID and hash used for file resolution.
+function bookPage(href, origin) {
+  if (typeof href !== 'string' || href.length > 2048 || /[\\?#\s\x00-\x1f]/.test(href)) return;
+  if (!href.startsWith('/book/') && !href.startsWith(origin + '/book/')) return;
+  try {
+    const url = new URL(href, origin);
+    if (url.origin !== origin || url.href.length > 2048) return;
+    const path = decodeURIComponent(url.pathname);
+    if (/^\/book\/[A-Za-z0-9_-]+\/[\p{L}\p{M}\p{N}._-]+\.html$/u.test(path)) return url.href;
+    if (/^\/book\/\d+\/[A-Za-z0-9]+(?:\/[\p{L}\p{M}\p{N}._-]+\.html)?$/u.test(path)) return url.href;
+  } catch { /* Invalid links should not discard otherwise usable books. */ }
+}
 function normalizeBook(book, formats, origin) {
   if (!book || typeof book !== 'object') return null;
   if (book.deleted === true || book.deleted === 1 || book.deleted === '1') return null;
@@ -539,10 +551,11 @@ function normalizeBook(book, formats, origin) {
   const author = typeof book.author === 'string' ? book.author.trim() : '';
   const isbn = isbnsOf(book);
   const language = languageCode(book.language);
+  const infoUrl = bookPage(book.href, origin);
   const sizeBytes = unsignedInteger(book.filesize) ?? parseSize(book.sizeBytes ?? book.filesizeString ?? book.size);
   return {
     guid: `${id}:${hash}`, title, bookTitle: title, format, sizeBytes,
-    infoUrl: `${origin}/book/${id}/${hash}`,
+    ...(infoUrl ? { infoUrl } : {}),
     seeders: null, leechers: null, primaryFileCount: 1,
     ...(author ? { author } : {}), ...(isbn ? { isbn } : {}),
     ...(language ? { language } : {}),
