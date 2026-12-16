@@ -49,7 +49,7 @@ In the **Add indexer** form for **Z-Library**, fill in the following fields.
 
 </details>
 
-Select **Test connection** on the saved source to verify your setup. Browser installation and signed updates take effect without a restart.
+Select **Test connection** on the saved source to verify login and run a one-result search. The test shows your remaining daily downloads when available. It never requests a download link. Browser installation and signed updates take effect without a restart.
 
 ### Z-Library mirrors
 
@@ -60,6 +60,8 @@ You can use any trusted Z-Library mirror that supports EAPI over HTTPS. Enter ju
 - `https://z-library.sk`
 
 Mirror availability varies by region. If a mirror is unreachable, change **Base URL**, select **Save**, then run **Test connection** again. Verify the domain before using it because the plugin sends your login details to that address.
+
+Book information links open the title on your configured mirror so you can review it before downloading.
 
 ## Settings
 

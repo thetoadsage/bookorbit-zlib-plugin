@@ -247,14 +247,77 @@ function deferred() {
   return { promise, resolve };
 }
 {
-  const setup = eapiCase(Array.from({ length: 5 }, () => fixture('eapi-empty.json')));
+  const profile = { success: 1, user: { downloads_limit: '10', downloads_today: 3 } };
+  const setup = eapiCase([fixture('eapi-empty.json'), profile]);
+  setup.config.settings.ebookFormats = 'pdf';
+  assert.deepEqual(await plugin.test(setup.config, setup.testHost),
+    { success: true, indexerName: 'Z-Library (7 of 10 downloads remaining today)' });
+  assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath, searchPath, '/eapi/user/profile']);
+  const params = new URLSearchParams(setup.calls[1].body);
+  assert.equal(params.get('limit'), '1');
+  assert.deepEqual(params.getAll('extensions[]'), ['pdf']);
+  assert.equal(setup.calls[2].method, 'GET');
+  assert.equal(setup.calls[2].redirect, 'manual');
+  assert.deepEqual(setup.calls[2].headers.Cookie, setup.calls[1].headers.Cookie);
+}
+{
+  const login = fixture('eapi-login.json');
+  Object.assign(login.user, { downloads_limit: 10, downloads_today: '11' });
+  const setup = eapiCase([challenge(), fixture('eapi-empty.json')], login);
+  assert.deepEqual(await plugin.test(setup.config, setup.testHost),
+    { success: true, indexerName: 'Z-Library (0 of 10 downloads remaining today)' });
+  assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath, searchPath, searchPath]);
+}
+for (const profile of [challenge({}, 404), { success: 1, user: { downloads_limit: '10', downloads_today: '' } },
+  { success: 0 }, new Response('invalid')]) {
+  const setup = eapiCase([fixture('eapi-empty.json'), profile]);
+  assert.deepEqual(await plugin.test(setup.config, setup.testHost), { success: true, indexerName: 'Z-Library' });
+}
+for (const [reply, expected] of [[challenge({}, 503), /HTTP 503/], [challenge({}), /HTTP 307/],
+  [challenge({}, 429), /rate limited/], [{ success: 1 }, /search failed/],
+  [{ success: 0, error: 'upstream-private-text' }, /search failed/]]) {
+  const setup = eapiCase([reply]);
+  const result = await plugin.test(setup.config, setup.testHost);
+  assert.equal(result.success, false);
+  assert.match(result.error, /^Login succeeded/);
+  assert.match(result.error, expected);
+  assert.doesNotMatch(JSON.stringify([result, setup.logs]), /upstream-private-text|fixture-session-key/);
+  assert.equal(setup.calls.length, 2);
+}
+{
+  const setup = eapiCase([]);
+  setup.config.settings.ebookFormats = 'xyz';
+  assert.equal((await plugin.test(setup.config, setup.testHost)).success, false);
+  assert.equal(setup.calls.length, 0);
+}
+{
+  const setups = [1, 2].map(() => eapiCase([fixture('eapi-empty.json'), fixture('eapi-empty.json')]));
+  const search = (setup) => plugin.search(titleQuery, setup.config, setup.testHost);
+  await Promise.all(setups.map(search));
+  plugin.forget(setups[0].config.id);
+  await Promise.all(setups.map(search));
+  assert.deepEqual(setups.map(({ calls }) => calls.filter(call => call.url.endsWith(loginPath)).length), [2, 1]);
+}
+{
+  const books = [1, '1', true, '0', false, 0].map((deleted, i) => ({
+    ...fixture('eapi-isbn.json').books[0], id: i + 1, deleted,
+    filesize: ['0', '0', '0', ' 1234 ', '0', '1.2'][i], filesizeString: '2 KB',
+  }));
+  const setup = eapiCase([{ success: 1, books }]);
+  setup.config.baseUrl = 'https://mirror.invalid:8443/path?private=discard#discard';
+  const rows = await plugin.search(titleQuery, setup.config, setup.testHost);
+  assert.deepEqual(rows.map(row => row.sizeBytes), [1234, 0, 2000]);
+  assert.equal(rows[0].infoUrl, 'https://mirror.invalid:8443/book/4/AbC123');
+}
+{
+  const setup = eapiCase(Array.from({ length: 9 }, () => fixture('eapi-empty.json')));
   await Promise.all([
     ...Array.from({ length: 5 }, () => plugin.search(titleQuery, setup.config, setup.testHost)),
     plugin.test(setup.config, setup.testHost),
   ]);
   assert.equal(setup.calls.filter((call) => call.url.endsWith('/user/login')).length, 1,
     'concurrent cold searches and Test share one pending login');
-  assert.equal(setup.calls.filter((call) => call.url.endsWith('/book/search')).length, 5);
+  assert.equal(setup.calls.filter((call) => call.url.endsWith('/book/search')).length, 6);
   await plugin.test(setup.config, setup.testHost);
   assert.equal(setup.calls.filter((call) => call.url.endsWith('/user/login')).length, 2,
     'Test still refreshes a completed cached session');
@@ -335,7 +398,7 @@ for (const oldFails of [false, true]) {
   const results = await plugin.search({ ...titleQuery, isbn13: '9780141439518' }, setup.config, setup.testHost);
   assert.equal(results.length, 1, 'ISBN result');
   assert.deepEqual(results[0], {
-    guid: '101:AbC123', title: 'Pride and Prejudice', bookTitle: 'Pride and Prejudice',
+    guid: '101:AbC123', infoUrl: 'https://example.invalid/book/101/AbC123', title: 'Pride and Prejudice', bookTitle: 'Pride and Prejudice',
     format: 'epub', sizeBytes: 1500000, seeders: null, leechers: null,
     primaryFileCount: 1, author: 'Jane Austen', isbn: '9780141439518', language: 'en',
   });
@@ -656,11 +719,11 @@ for (const input of [null, '', 'zzz', 'not_a_code', 'unknown language']) {
   assert.equal(results[1].isbn, undefined, 'optional ISBN missing');
 }
 {
-  const setup = eapiCase([], { success: 1 }, { 'set-cookie': 'remix_userid=fixture-user; Path=/, remix_userkey=fixture-key; Path=/' });
+  const setup = eapiCase([fixture('eapi-empty.json'), {}], { success: 1 }, { 'set-cookie': 'remix_userid=fixture-user; Path=/, remix_userkey=fixture-key; Path=/' });
   assert.equal((await plugin.test(setup.config, setup.testHost)).success, true, 'response cookie session fallback');
 }
 {
-  const setup = eapiCase([], { success: 1, user: { id: '', remix_userkey: '' } },
+  const setup = eapiCase([fixture('eapi-empty.json'), {}], { success: 1, user: { id: '', remix_userkey: '' } },
     { 'set-cookie': 'remix_userid=fixture-user; Path=/, remix_userkey=fixture-key; Path=/' });
   assert.equal((await plugin.test(setup.config, setup.testHost)).success, true, 'empty JSON session values use cookie fallback');
 }
@@ -714,10 +777,12 @@ for (const expiresAgain of [false, true]) {
   assert.equal(setup.calls.filter((call) => call.url.endsWith('/file')).length, 2,
     'HTTP 200 body-level file expiry retries once and stops if the renewed session also fails');
 }
-{
-  const setup = eapiCase([{ success: 0, error: 'daily download quota reached' }]);
+for (const refusal of [{ error: 'daily download quota reached' }, { message: 'Too many downloads' },
+  { message: 'Daily allowance exhausted' },
+  { error: 'session expired', message: 'DOWNLOAD_LIMIT' }]) {
+  const setup = eapiCase([{ success: 0, ...refusal }]);
   await assert.rejects(plugin.resolveFile(selectedRelease, setup.config, setup.testHost),
-    { failure: 'error', message: 'Z-Library download limit reached' });
+    { failure: 'throttled', message: 'Z-Library download limit reached' });
   assert.equal(setup.calls.length, 2, 'download quotas do not trigger login or resolution retries');
 }
 for (const path of ['/user/login', '/book/search', '/file']) {

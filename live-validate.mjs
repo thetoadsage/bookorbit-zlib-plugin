@@ -132,8 +132,8 @@ async function main() {
   let outcome = 'ok';
   try {
     if (email && password) {
-      const login = await plugin.test(config, host);
-      if (!login.success) throw host.fail('unauthorized', 'authentication failed');
+      const test = await plugin.test(config, host);
+      if (!test.success) throw host.fail('connectionTestFailed', 'connection test failed');
       const releases = await plugin.search({
         mediaKind: 'ebook', title: 'Pride and Prejudice', author: 'Jane Austen',
         isbn13: null, language: null, limit: 10,
