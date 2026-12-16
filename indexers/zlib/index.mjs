@@ -1,5 +1,5 @@
 /** BookOrbit API v1 indexer. EAPI by default; mock mode stays available offline. */
-const VERSION = '0.1.8';
+const VERSION = '0.1.9';
 const UPDATE_CHANNEL = {"manifestUrl":"https://raw.githubusercontent.com/thetoadsage/bookorbit-zlib-plugin/main/updates/zlib.json","ed25519PublicKey":"KTEha_IggcdSW-p1rD8C3futl41KsOIZrS11OqF7R3M"}; // scripts/sign-update.mjs fills this with the publisher's public key and URL.
 const FORMATS = ['epub', 'azw3', 'mobi', 'pdf'];
 const MOCK_BOOKS = [{
@@ -36,19 +36,20 @@ const mockProvider = {
 };
 
 const eapiProvider = {
-  async search(query, config, host, formats) {
+  async search(query, config, host, formats, signal) {
     let session = await login(config, host);
     const limit = Math.min(50, Math.max(1, query.limit || 20));
     const isbn = cleanIsbn(query.isbn13);
     const text = host.buildSearchText(query).trim();
     const search = async (message) => {
       const activeSession = session;
-      try { return await searchPage(message, limit, query, formats, config, host, activeSession); }
+      // A session refresh must not reset this query's server-error retry budget.
+      const retry = { signal, used: false };
+      try { return await searchPage(message, limit, query, formats, config, host, activeSession, retry); }
       catch (error) {
         if (error?.failure !== 'unauthorized') throw error;
-        invalidateSession(config, activeSession);
-        session = await login(config, host);
-        return searchPage(message, limit, query, formats, config, host, session);
+        session = await login(config, host, { expired: activeSession });
+        return searchPage(message, limit, query, formats, config, host, session, retry);
       }
     };
     if (config.settings?.isbnFirst === true) {
@@ -67,11 +68,22 @@ const eapiProvider = {
     return releases;
   },
   async test(config, host) {
+    const formats = configuredFormats(config);
+    if (!formats.length) return { success: false, error: 'Select at least one supported ebook format.' };
+    let session;
     try {
-      await login(config, host, true);
-      return { success: true, indexerName: 'Z-Library' };
-    } catch {
-      return { success: false, error: 'Z-Library EAPI authentication failed' };
+      session = await login(config, host, { refresh: true });
+    } catch (error) {
+      return { success: false, error: testFailure('Login', error) };
+    }
+    try {
+      await searchPage('Pride and Prejudice', 1, {}, formats, config, host, session);
+      const allowance = session.allowance || await profileAllowance(config, host, session);
+      requireCurrent(config, host, session);
+      return { success: true, indexerName: 'Z-Library' + allowance };
+    } catch (error) {
+      if (error?.failure === 'unauthorized') invalidateSession(config, session);
+      return { success: false, error: testFailure('Login succeeded, but Z-Library search', error) };
     }
   },
   async resolveFile(release, config, host) {
@@ -83,8 +95,7 @@ const eapiProvider = {
     try { data = await getFileResponse(config, host, path, session); }
     catch (error) {
       if (error?.failure !== 'unauthorized') throw error;
-      invalidateSession(config, session);
-      session = await login(config, host);
+      session = await login(config, host, { expired: session });
       data = await getFileResponse(config, host, path, session);
     }
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
@@ -92,7 +103,6 @@ const eapiProvider = {
     }
     if (data.success === 0) {
       const reason = String(data.error ?? data.message ?? '');
-      if (/limit|quota|daily/i.test(reason)) throw host.fail('error', 'Z-Library download limit reached');
       if (/removed|unavailable|not found|deleted/i.test(reason)) throw host.fail('error', 'book is no longer available');
       throw host.fail('error', 'Z-Library could not resolve this book');
     }
@@ -135,7 +145,7 @@ export default {
   supportsIsbnSearch: true,
   usesCategories: false,
   seedsBack: false,
-  defaultBaseUrl: 'https://z-lib.gd',
+  defaultBaseUrl: 'https://z-lib.sk',
   baseUrlHint: 'EAPI uses this HTTPS base URL. Mock mode works offline.',
   settingsFields: [
     { key: 'provider', type: 'string', label: 'Provider (mock or eapi)', default: 'eapi' },
@@ -144,12 +154,13 @@ export default {
     { key: 'ebookFormats', type: 'string', label: 'Ebook formats', default: FORMATS.join(','), format: 'list', options: FORMATS, minItems: 1 },
     { key: 'languages', type: 'string', label: 'Languages', default: '', format: 'list' },
   ],
+  forget(indexerId) { sessions.delete(indexerId); },
   async search(query, config, host, signal) {
     if (query.mediaKind !== 'ebook') throw host.fail('unsupportedMedium', 'only ebooks are available');
     if (signal?.aborted) return [];
-    const formats = list(config.settings?.ebookFormats || FORMATS.join(',')).filter((value) => FORMATS.includes(value));
+    const formats = configuredFormats(config);
     if (formats.length === 0) throw host.fail('unsupportedMedium', 'no supported ebook formats are configured');
-    const releases = await provider(config, host).search(query, config, host, formats);
+    const releases = await provider(config, host).search(query, config, host, formats, signal);
     host.logger.log(`[zlib.search] found=${releases.length}`);
     return releases;
   },
@@ -163,6 +174,52 @@ export default {
     return file;
   },
 };
+
+function configuredFormats(config) {
+  return list(config.settings?.ebookFormats || FORMATS.join(',')).filter((value) => FORMATS.includes(value));
+}
+function testFailure(stage, error) {
+  // Only expose known failure categories or a numeric status, never upstream text.
+  if (error?.failure === 'unreachable') {
+    return stage === 'Login'
+      ? 'Could not reach Z-Library. Check the Base URL and network connection.'
+      : 'Login succeeded, but the Z-Library search endpoint could not be reached. Check the network or try again later.';
+  }
+  const status = error?.eapiStatus;
+  if (status === 500) return stage + ' returned HTTP 500 (server error). Try again later.';
+  if (Number.isInteger(status) && status >= 100 && status <= 599) {
+    return stage + ' returned HTTP ' + status + '. Check the Base URL.';
+  }
+  if (error?.failure === 'throttled') return stage + ' was rate limited. Try again later.';
+  if (error?.failure === 'timeout') return stage + ' timed out.';
+  if (stage === 'Login' && error?.failure === 'unauthorized') return 'Z-Library EAPI authentication failed';
+  return stage + ' failed. Check the Base URL.';
+}
+function unsignedInteger(value) {
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) value = Number(value);
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+function dailyAllowance(user) {
+  const limit = unsignedInteger(user?.downloads_limit);
+  const used = unsignedInteger(user?.downloads_today);
+  if (limit === null || used === null) return '';
+  return ' (' + Math.max(0, limit - used) + ' of ' + limit + ' downloads remaining today)';
+}
+async function profileAllowance(config, host, session) {
+  // Optional metadata. A mirror without a profile endpoint can still search.
+  try {
+    requireCurrent(config, host, session);
+    const response = await host.fetch(eapiUrl(config, '/eapi/user/profile', host), {
+      method: 'GET', headers: authHeaders(session), redirect: 'manual',
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return '';
+    }
+    const data = await response.json();
+    return data?.success === 1 ? dailyAllowance(data.user ?? data.response) : '';
+  } catch { return ''; }
+}
 
 function provider(config, host) {
   const mode = config.settings?.provider || 'eapi';
@@ -228,26 +285,39 @@ function mergeReleases(groups, limit) {
   }
   return merged;
 }
-function sessionKey(config) { return `${config.id}:${config.baseUrl}:${String(config.settings?.email ?? '').trim()}`; }
 function invalidateSession(config, session) {
-  const key = sessionKey(config);
+  const key = config.id;
   if (sessions.get(key)?.session === session) sessions.delete(key);
 }
 function eapiUrl(config, path, host) {
   try {
     const base = new URL(config.baseUrl);
-    if (base.protocol !== 'https:') throw new Error('HTTPS required');
+    if (base.protocol !== 'https:' || base.username || base.password) throw new Error('HTTPS required');
     return new URL(path, base).href;
   } catch { throw host.fail('error', 'EAPI requires a valid HTTPS base URL'); }
 }
-async function login(config, host, refresh = false) {
+// Keep a generation across ordinary refreshes. Forget or a settings change ends it,
+// even if the operator immediately saves the same values again.
+function requireCurrent(config, host, session) {
+  if (sessions.get(config.id)?.generation !== session.generation) {
+    throw host.fail('unauthorized', 'Z-Library session is no longer current');
+  }
+}
+async function login(config, host, { refresh = false, expired } = {}) {
   const email = String(config.settings?.email ?? '').trim();
   const password = config.credential;
   if (!email || !password) throw host.fail('unauthorized', 'EAPI email and password are required');
-  const key = sessionKey(config);
+  const key = config.id;
   const cached = sessions.get(key);
-  if (cached?.credential === password && (cached.pending || !refresh)) return cached.pending ?? cached.session;
-  const entry = { credential: password };
+  const sameConfig = cached?.credential === password && cached.email === email && cached.baseUrl === config.baseUrl;
+  if (expired) {
+    requireCurrent(config, host, expired);
+    if (!sameConfig) throw host.fail('unauthorized', 'Z-Library settings changed');
+    refresh = cached.session === expired;
+  }
+  if (sameConfig && (cached.pending || !refresh)) return cached.pending ?? cached.session;
+  const generation = sameConfig ? cached.generation : Symbol();
+  const entry = { credential: password, email, baseUrl: config.baseUrl, generation };
   entry.pending = (async () => {
     let responseHeaders;
     const data = await post(config, host, '/eapi/user/login', { email, password }, null, (headers) => { responseHeaders = headers; });
@@ -256,7 +326,7 @@ async function login(config, host, refresh = false) {
     const id = String(firstPresent(user?.id, user?.user_id, cookieValue(cookie, 'remix_userid')));
     const userkey = String(firstPresent(user?.remix_userkey, user?.user_key, cookieValue(cookie, 'remix_userkey')));
     if (data?.success === 0 || !id || !userkey) throw host.fail('unauthorized', 'EAPI authentication failed');
-    return { id, userkey };
+    return { id, userkey, generation, allowance: dailyAllowance(user) };
   })();
   sessions.set(key, entry); // Share authentication without caching failed attempts.
   try {
@@ -269,18 +339,30 @@ async function login(config, host, refresh = false) {
     delete entry.pending;
   }
 }
-async function searchPage(message, limit, query, formats, config, host, session) {
+async function searchPage(message, limit, query, formats, config, host, session, retry = {}) {
   const languages = list(config.settings?.languages || query.language || '');
   const params = new URLSearchParams({ message, page: '1', limit: String(limit), order: 'relevance' });
   for (const value of languages) params.append('languages[]', languageName(value));
   for (const value of formats) params.append('extensions[]', value);
-  const data = await post(config, host, '/eapi/book/search', params, session);
+  const send = () => post(config, host, '/eapi/book/search', params, session);
+  let data;
+  try { data = await send(); }
+  catch (error) {
+    if (error?.eapiStatus !== 500 || retry.used || error.hasRetryAfter) throw error;
+    retry.used = true;
+    if (!retry.signal?.aborted) await new Promise(resolve => setTimeout(resolve, 500));
+    if (retry.signal?.aborted) throw host.fail('timeout', 'Z-Library search cancelled');
+    // Start with the original headers. Redirect cookies belong only to their own 307 retry.
+    data = await send();
+  }
   if (data?.success === 0) {
     if (isAuthFailure(data)) throw host.fail('unauthorized', 'EAPI session expired');
     throw host.fail('error', 'EAPI search failed');
   }
   if (!Array.isArray(data?.books)) throw host.fail('error', 'EAPI search response has no books array');
-  return data.books.map((book) => normalizeBook(book, formats)).filter(Boolean);
+  requireCurrent(config, host, session);
+  const origin = new URL(config.baseUrl).origin;
+  return data.books.map((book) => normalizeBook(book, formats, origin)).filter(Boolean);
 }
 async function post(config, host, path, params, session, inspectHeaders) {
   const headers = { 'Content-Type': 'application/x-www-form-urlencoded', ...authHeaders(session) };
@@ -289,7 +371,7 @@ async function post(config, host, path, params, session, inspectHeaders) {
   const request = { method: 'POST', headers, body: new URLSearchParams(params).toString(), redirect: 'manual' };
   try {
     response = path === '/eapi/book/search'
-      ? await fetchWithScopedRetry(host, url, request, 'search')
+      ? await fetchWithScopedRetry(host, url, request, 'search', config, session)
       : await host.fetch(url, request);
   } catch (error) {
     if (error?.failure) throw error;
@@ -299,13 +381,22 @@ async function post(config, host, path, params, session, inspectHeaders) {
   if (response.status === 401 || response.status === 403) throw host.fail('unauthorized', 'EAPI rejected the request');
   if (path === '/eapi/user/login' && response.status === 400) throw host.fail('unauthorized', 'EAPI rejected the login');
   if (response.status === 429) throw host.fail('throttled', 'EAPI is rate limiting requests');
-  if (!response.ok) throw host.fail('error', `EAPI returned HTTP ${response.status}`);
+  if (!response.ok) {
+    const error = host.fail('error', `EAPI returned HTTP ${response.status}`);
+    error.eapiStatus = response.status;
+    if (response.status === 500) {
+      error.hasRetryAfter = response.headers.has('retry-after');
+      await response.body?.cancel();
+    }
+    throw error;
+  }
   inspectHeaders?.(response.headers);
   try { return await response.json(); }
   catch { throw host.fail('error', 'EAPI returned invalid JSON'); }
 }
 // Only retry the original request. Never send credentials to a redirect target.
-async function fetchWithScopedRetry(host, url, request, operation) {
+async function fetchWithScopedRetry(host, url, request, operation, config, session) {
+  requireCurrent(config, host, session);
   const response = await host.fetch(url, request);
   if (response.status !== 307) return response;
   const cookies = redirectCookies(response.headers, url);
@@ -315,6 +406,7 @@ async function fetchWithScopedRetry(host, url, request, operation) {
     return response;
   }
   const headers = { ...request.headers, Cookie: [request.headers.Cookie, ...cookies].filter(Boolean).join('; ') };
+  requireCurrent(config, host, session);
   const retry = await host.fetch(url, { ...request, headers });
   if (retry.status === 307) {
     await retry.body?.cancel();
@@ -392,12 +484,22 @@ function authHeaders(session) {
   }
   return headers;
 }
+function downloadQuotaReached(value) {
+  if (typeof value !== 'string') return false;
+  const text = value.toLowerCase().replace(/[\s_-]+/g, ' ').trim();
+  if (/\b(?:not|never|haven't|hasn't) (?:yet )?(?:reached|exceeded|exhausted)\b/.test(text)) return false;
+  return /\btoo many downloads\b/.test(text) ||
+    /^quota (?:exceeded|exhausted|reached)[.!]?$/.test(text) ||
+    /^(?:daily )?download (?:limit|quota)$/.test(text) ||
+    /\b(?:daily (?:download )?|download )(?:limit|quota|allowance) (?:has been |is )?(?:reached|exceeded|exhausted)\b/.test(text) ||
+    /\b(?:reached|exceeded|exhausted) (?:your |the )?(?:daily (?:download )?|download )(?:limit|quota|allowance)\b/.test(text);
+}
 async function getFileResponse(config, host, path, session) {
   let response;
   try {
     response = await fetchWithScopedRetry(host, eapiUrl(config, path, host), {
       method: 'GET', headers: authHeaders(session), redirect: 'manual',
-    }, 'resolve');
+    }, 'resolve', config, session);
   } catch (error) {
     if (error?.failure) throw error;
     if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw host.fail('timeout', 'Z-Library file request timed out');
@@ -410,7 +512,14 @@ async function getFileResponse(config, host, path, session) {
   let data;
   try { data = await response.json(); }
   catch { throw host.fail('error', 'unexpected file-resolution response'); }
-  if (data?.success === 0 && isAuthFailure(data)) throw host.fail('unauthorized', 'Z-Library session expired');
+  requireCurrent(config, host, session);
+  if (data?.success === 0) {
+    // Check quota before expiry so a quota refusal never spends another request.
+    if ([data.error, data.message].some(downloadQuotaReached)) {
+      throw host.fail('throttled', 'Z-Library download limit reached');
+    }
+    if (isAuthFailure(data)) throw host.fail('unauthorized', 'Z-Library session expired');
+  }
   return data;
 }
 const graphemes = typeof globalThis.Intl?.Segmenter === 'function'
@@ -441,8 +550,21 @@ function fileName(title, author, format) {
   const name = stem.replace(/[.\s]+$/g, '') || 'book';
   return `${name}.${format}`;
 }
-function normalizeBook(book, formats) {
+// The public page identifier can differ from the ID and hash used for file resolution.
+function bookPage(href, origin) {
+  if (typeof href !== 'string' || href.length > 2048 || /[\\?#\s\x00-\x1f]/.test(href)) return;
+  if (!href.startsWith('/book/') && !href.startsWith(origin + '/book/')) return;
+  try {
+    const url = new URL(href, origin);
+    if (url.origin !== origin || url.href.length > 2048) return;
+    const path = decodeURIComponent(url.pathname);
+    if (/^\/book\/[A-Za-z0-9_-]+\/[\p{L}\p{M}\p{N}._-]+\.html$/u.test(path)) return url.href;
+    if (/^\/book\/\d+\/[A-Za-z0-9]+(?:\/[\p{L}\p{M}\p{N}._-]+\.html)?$/u.test(path)) return url.href;
+  } catch { /* Invalid links should not discard otherwise usable books. */ }
+}
+function normalizeBook(book, formats, origin) {
   if (!book || typeof book !== 'object') return null;
+  if (book.deleted === true || book.deleted === 1 || book.deleted === '1') return null;
   const id = String(book.id ?? '').trim();
   const hash = typeof book.hash === 'string' ? book.hash.trim() : '';
   const title = typeof book.title === 'string' ? book.title.trim() : '';
@@ -451,10 +573,11 @@ function normalizeBook(book, formats) {
   const author = typeof book.author === 'string' ? book.author.trim() : '';
   const isbn = isbnsOf(book);
   const language = languageCode(book.language);
-  const sizeBytes = Number.isFinite(book.filesize) && book.filesize >= 0
-    ? book.filesize : parseSize(book.sizeBytes ?? book.filesizeString ?? book.size);
+  const infoUrl = bookPage(book.href, origin);
+  const sizeBytes = unsignedInteger(book.filesize) ?? parseSize(book.sizeBytes ?? book.filesizeString ?? book.size);
   return {
     guid: `${id}:${hash}`, title, bookTitle: title, format, sizeBytes,
+    ...(infoUrl ? { infoUrl } : {}),
     seeders: null, leechers: null, primaryFileCount: 1,
     ...(author ? { author } : {}), ...(isbn ? { isbn } : {}),
     ...(language ? { language } : {}),

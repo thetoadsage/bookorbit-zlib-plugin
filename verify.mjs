@@ -16,7 +16,7 @@ assert.equal(plugin.apiVersion, 1);
 assert.equal(plugin.type, 'zlib');
 assert.match(plugin.version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
 assert.equal(plugin.label, 'Z-Library');
-assert.equal(plugin.defaultBaseUrl, 'https://z-lib.gd');
+assert.equal(plugin.defaultBaseUrl, 'https://z-lib.sk');
 assert.equal(plugin.settingsFields.find((field) => field.key === 'provider').default, 'eapi');
 assert.equal(plugin.requiresCredential, true);
 assert.deepEqual(plugin.mediaKinds, ['ebook']);
@@ -247,14 +247,167 @@ function deferred() {
   return { promise, resolve };
 }
 {
-  const setup = eapiCase(Array.from({ length: 5 }, () => fixture('eapi-empty.json')));
+  const profile = { success: 1, user: { downloads_limit: '10', downloads_today: 3 } };
+  const setup = eapiCase([fixture('eapi-empty.json'), profile]);
+  setup.config.settings.ebookFormats = 'pdf';
+  assert.deepEqual(await plugin.test(setup.config, setup.testHost),
+    { success: true, indexerName: 'Z-Library (7 of 10 downloads remaining today)' });
+  assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath, searchPath, '/eapi/user/profile']);
+  const params = new URLSearchParams(setup.calls[1].body);
+  assert.equal(params.get('limit'), '1');
+  assert.deepEqual(params.getAll('extensions[]'), ['pdf']);
+  assert.equal(setup.calls[2].method, 'GET');
+  assert.equal(setup.calls[2].redirect, 'manual');
+  assert.deepEqual(setup.calls[2].headers.Cookie, setup.calls[1].headers.Cookie);
+}
+{
+  const login = fixture('eapi-login.json');
+  Object.assign(login.user, { downloads_limit: 10, downloads_today: '11' });
+  const setup = eapiCase([challenge(), fixture('eapi-empty.json')], login);
+  assert.deepEqual(await plugin.test(setup.config, setup.testHost),
+    { success: true, indexerName: 'Z-Library (0 of 10 downloads remaining today)' });
+  assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath, searchPath, searchPath]);
+}
+for (const profile of [challenge({}, 404), { success: 1, user: { downloads_limit: '10', downloads_today: '' } },
+  { success: 0 }, new Response('invalid')]) {
+  const setup = eapiCase([fixture('eapi-empty.json'), profile]);
+  assert.deepEqual(await plugin.test(setup.config, setup.testHost), { success: true, indexerName: 'Z-Library' });
+}
+{
+  const failed = challenge({}, 500);
+  const setup = eapiCase([challenge(), failed, challenge(), fixture('eapi-empty.json'), {}]);
+  assert.equal((await plugin.test(setup.config, setup.testHost)).success, true);
+  assert.equal(failed.bodyUsed, true);
+  assert.equal(setup.calls.length, 6, 'login, two searches with scoped redirects, profile');
+  assert.deepEqual(setup.calls[3], setup.calls[1], 'new search drops the previous redirect cookie');
+  assert.deepEqual(setup.calls[4], setup.calls[2]);
+}
+{
+  const setup = eapiCase([challenge({}, 500), fixture('eapi-isbn.json')]);
+  assert.equal((await plugin.search(titleQuery, setup.config, setup.testHost)).length, 1);
+  assert.equal(setup.calls.length, 3);
+  assert.deepEqual(setup.calls[1], setup.calls[2]);
+}
+{
+  const setup = eapiCase([challenge({}, 500), challenge({}, 500)]);
+  const result = await plugin.test(setup.config, setup.testHost);
+  assert.equal(result.success, false);
+  assert.match(result.error, /Login succeeded.*HTTP 500.*Try again later/);
+  assert.equal(setup.calls.length, 3);
+}
+{
+  const setup = eapiCase([challenge({}, 500), challenge({}, 401), challenge({}, 500)]);
+  await assert.rejects(plugin.search(titleQuery, setup.config, setup.testHost), { eapiStatus: 500 });
+  assert.equal(setup.calls.length, 5, 'refresh does not reset the HTTP 500 retry budget');
+}
+{
+  const setup = eapiCase([challenge({ 'retry-after': '60' }, 500)]);
+  await assert.rejects(plugin.search(titleQuery, setup.config, setup.testHost), { eapiStatus: 500 });
+  assert.equal(setup.calls.length, 2, 'never retry ahead of a server cooldown');
+}
+for (const action of ['abort', 'forget']) {
+  const setup = eapiCase([challenge({}, 500)]);
+  const controller = new AbortController();
+  const fetch = setup.testHost.fetch;
+  setup.testHost.fetch = async (url, init) => {
+    const response = await fetch(url, init);
+    if (url.endsWith(searchPath)) setTimeout(() => {
+      if (action === 'abort') controller.abort();
+      else plugin.forget(setup.config.id);
+    }, 10);
+    return response;
+  };
+  await assert.rejects(plugin.search(titleQuery, setup.config, setup.testHost, controller.signal),
+    { failure: action === 'abort' ? 'timeout' : 'unauthorized' });
+  assert.equal(setup.calls.length, 2, 'do not retry a cancelled or forgotten search');
+}
+for (const stage of [loginPath, searchPath]) {
+  const setup = eapiCase([]);
+  const fetch = setup.testHost.fetch;
+  setup.testHost.fetch = (url, init) => {
+    if (!url.endsWith(stage)) return fetch(url, init);
+    throw new TypeError('private network detail', { cause: { code: 'ECONNREFUSED' } });
+  };
+  const result = await plugin.test(setup.config, setup.testHost);
+  assert.equal(result.success, false);
+  assert.match(result.error, stage === loginPath ? /Could not reach Z-Library/ : /Login succeeded.*could not be reached/);
+  assert.doesNotMatch(result.error, /authentication failed|private network detail/);
+}
+{
+  const setup = eapiCase([], {}, {}, 500);
+  assert.match((await plugin.test(setup.config, setup.testHost)).error, /Login returned HTTP 500/);
+  assert.equal(setup.calls.length, 1);
+}
+for (const [reply, expected] of [[challenge({}, 503), /HTTP 503/], [challenge({}), /HTTP 307/],
+  [challenge({}, 429), /rate limited/], [{ success: 1 }, /search failed/],
+  [{ success: 0, error: 'upstream-private-text' }, /search failed/]]) {
+  const setup = eapiCase([reply]);
+  // BookOrbit prefixes errors with the configured source name.
+  setup.testHost.fail = (kind, message) => host.fail(kind, 'Private source: ' + message);
+  const result = await plugin.test(setup.config, setup.testHost);
+  assert.equal(result.success, false);
+  assert.match(result.error, /^Login succeeded/);
+  assert.match(result.error, expected);
+  assert.doesNotMatch(JSON.stringify([result, setup.logs]), /Private source|upstream-private-text|fixture-session-key/);
+  assert.equal(setup.calls.length, 2);
+}
+{
+  const setup = eapiCase([], {}, {}, 502);
+  setup.testHost.fail = (kind, message) => host.fail(kind, 'Private source: ' + message);
+  assert.deepEqual(await plugin.test(setup.config, setup.testHost),
+    { success: false, error: 'Login returned HTTP 502. Check the Base URL.' });
+}
+{
+  const setup = eapiCase([]);
+  setup.config.settings.ebookFormats = 'xyz';
+  assert.equal((await plugin.test(setup.config, setup.testHost)).success, false);
+  assert.equal(setup.calls.length, 0);
+}
+{
+  const setups = [1, 2].map(() => eapiCase([fixture('eapi-empty.json'), fixture('eapi-empty.json')]));
+  const search = (setup) => plugin.search(titleQuery, setup.config, setup.testHost);
+  await Promise.all(setups.map(search));
+  plugin.forget(setups[0].config.id);
+  await Promise.all(setups.map(search));
+  assert.deepEqual(setups.map(({ calls }) => calls.filter(call => call.url.endsWith(loginPath)).length), [2, 1]);
+}
+{
+  const books = [1, '1', true, '0', false, 0].map((deleted, i) => ({
+    ...fixture('eapi-isbn.json').books[0], id: i + 1, deleted, href: '/book/4/AbC123',
+    filesize: ['0', '0', '0', ' 1234 ', '0', '1.2'][i], filesizeString: '2 KB',
+  }));
+  const setup = eapiCase([{ success: 1, books }]);
+  setup.config.baseUrl = 'https://mirror.invalid:8443/path?private=discard#discard';
+  const rows = await plugin.search(titleQuery, setup.config, setup.testHost);
+  assert.deepEqual(rows.map(row => row.sizeBytes), [1234, 0, 2000]);
+  assert.equal(rows[0].infoUrl, 'https://mirror.invalid:8443/book/4/AbC123');
+}
+{
+  const page = '/book/Az19BcDx02/pride-and-prejudice.html';
+  const origin = 'https://example.invalid';
+  const hrefs = [origin + page, '/book/101/AbC123/édition.html', '/book/opaque/%E6%9B%B8.html',
+    undefined, '', '/', '//other.invalid' + page, 'https://other.invalid' + page, 'https://user@example.invalid' + page,
+    page + '?token=private', page + '#private', '/book/abc/a%2Fb.html', '/book/abc/%ZZ.html',
+    '/book/abc/a%252Fb.html', '/book/abc/../../profile', '/book/abc/file', '/eapi/book/101/AbC123/file'];
+  const books = hrefs.map((href, i) => ({ ...fixture('eapi-isbn.json').books[0], id: 101 + i, href }));
+  const setup = eapiCase([{ success: 1, books }]);
+  const rows = await plugin.search({ ...titleQuery, limit: 50 }, setup.config, setup.testHost);
+  assert.equal(rows.length, books.length);
+  assert.equal(rows[0].guid, '101:AbC123');
+  assert.equal(rows[0].infoUrl, origin + page);
+  assert.equal(rows[1].infoUrl, origin + '/book/101/AbC123/%C3%A9dition.html');
+  assert.equal(rows[2].infoUrl, origin + hrefs[2]);
+  assert.ok(rows.slice(3).every(row => !('infoUrl' in row)), 'never guess a page or expose unsafe links');
+}
+{
+  const setup = eapiCase(Array.from({ length: 9 }, () => fixture('eapi-empty.json')));
   await Promise.all([
     ...Array.from({ length: 5 }, () => plugin.search(titleQuery, setup.config, setup.testHost)),
     plugin.test(setup.config, setup.testHost),
   ]);
   assert.equal(setup.calls.filter((call) => call.url.endsWith('/user/login')).length, 1,
     'concurrent cold searches and Test share one pending login');
-  assert.equal(setup.calls.filter((call) => call.url.endsWith('/book/search')).length, 5);
+  assert.equal(setup.calls.filter((call) => call.url.endsWith('/book/search')).length, 6);
   await plugin.test(setup.config, setup.testHost);
   assert.equal(setup.calls.filter((call) => call.url.endsWith('/user/login')).length, 2,
     'Test still refreshes a completed cached session');
@@ -295,7 +448,8 @@ for (const oldFails of [false, true]) {
   setup.config.credential = 'replacement-fixture-password';
   await plugin.search(titleQuery, setup.config, setup.testHost);
   oldLogin.resolve(Response.json(oldFails ? fixture('eapi-auth-failure.json') : fixture('eapi-login.json')));
-  assert.equal((await oldResult)[0].status, oldFails ? 'rejected' : 'fulfilled');
+  assert.equal((await oldResult)[0].status, 'rejected');
+  assert.equal(usedSessions.length, 1, 'a superseded login cannot start a search');
   await plugin.search(titleQuery, setup.config, setup.testHost);
   assert.equal(logins, 2, 'old in-flight credentials cannot overwrite or evict the newer session');
   assert.equal(usedSessions.at(-1), 'new-fixture-session');
@@ -656,11 +810,11 @@ for (const input of [null, '', 'zzz', 'not_a_code', 'unknown language']) {
   assert.equal(results[1].isbn, undefined, 'optional ISBN missing');
 }
 {
-  const setup = eapiCase([], { success: 1 }, { 'set-cookie': 'remix_userid=fixture-user; Path=/, remix_userkey=fixture-key; Path=/' });
+  const setup = eapiCase([fixture('eapi-empty.json'), {}], { success: 1 }, { 'set-cookie': 'remix_userid=fixture-user; Path=/, remix_userkey=fixture-key; Path=/' });
   assert.equal((await plugin.test(setup.config, setup.testHost)).success, true, 'response cookie session fallback');
 }
 {
-  const setup = eapiCase([], { success: 1, user: { id: '', remix_userkey: '' } },
+  const setup = eapiCase([fixture('eapi-empty.json'), {}], { success: 1, user: { id: '', remix_userkey: '' } },
     { 'set-cookie': 'remix_userid=fixture-user; Path=/, remix_userkey=fixture-key; Path=/' });
   assert.equal((await plugin.test(setup.config, setup.testHost)).success, true, 'empty JSON session values use cookie fallback');
 }
@@ -702,6 +856,71 @@ const selectedRelease = { guid: '101:AbC123', title: 'Bad:/\\ *Title?\n', author
   assert.equal(setup.calls.filter((call) => call.url.endsWith('/user/login')).length, 1,
     'search and file resolution share a pending login');
 }
+{
+  const setup = eapiCase([challenge({}, 500)]);
+  await assert.rejects(plugin.resolveFile(selectedRelease, setup.config, setup.testHost), /HTTP 500/);
+  assert.equal(setup.calls.length, 2, 'no HTTP 500 retry on a quota-consuming file request');
+}
+// A late response must not revive a forgotten source or displace its replacement.
+for (const operation of ['search', 'resolve']) {
+  for (const replacement of ['none', 'same', 'changed']) {
+    const setup = eapiCase([fixture('eapi-empty.json'), fixture('eapi-empty.json')]);
+    const started = deferred();
+    const delayed = deferred();
+    const fetch = setup.testHost.fetch;
+    let oldCalls = 0;
+    const oldHost = { ...setup.testHost, fetch(url, init) {
+      oldCalls++;
+      if (oldCalls === 2) {
+        started.resolve();
+        return delayed.promise;
+      }
+      return fetch(url, init);
+    } };
+    const request = operation === 'search' ? plugin.search(titleQuery, setup.config, oldHost)
+      : plugin.resolveFile(selectedRelease, setup.config, oldHost);
+    await started.promise;
+    plugin.forget(setup.config.id);
+    const current = structuredClone(setup.config);
+    if (replacement === 'changed') {
+      current.baseUrl = 'https://replacement.invalid';
+      current.credential = 'replacement-fixture-password';
+    }
+    if (replacement !== 'none') await plugin.search(titleQuery, current, setup.testHost);
+    delayed.resolve(Response.json({ success: 0 }, { status: 401 }));
+    await assert.rejects(request, { failure: 'unauthorized' });
+    assert.equal(oldCalls, 2, 'no further requests using stale settings');
+    await plugin.search(titleQuery, current, setup.testHost);
+    assert.equal(setup.calls.filter(call => call.url.endsWith(loginPath)).length, 2);
+  }
+}
+for (const reply of [challenge(), fixture('eapi-empty.json')]) {
+  const setup = eapiCase([reply]);
+  const fetch = setup.testHost.fetch;
+  setup.testHost.fetch = async (url, init) => {
+    const response = await fetch(url, init);
+    if (url.endsWith(searchPath)) plugin.forget(setup.config.id);
+    return response;
+  };
+  assert.equal((await plugin.test(setup.config, setup.testHost)).success, false);
+  assert.equal(setup.calls.length, 2, 'no redirect retry or profile lookup after forget');
+}
+{
+  const setup = eapiCase([fixture('eapi-empty.json'), { success: 1, user: { downloads_limit: 10, downloads_today: 3 } }]);
+  const fetch = setup.testHost.fetch;
+  setup.testHost.fetch = async (url, init) => {
+    const response = await fetch(url, init);
+    if (url.endsWith('/user/profile')) plugin.forget(setup.config.id);
+    return response;
+  };
+  assert.equal((await plugin.test(setup.config, setup.testHost)).success, false, 'discard a stale profile result');
+}
+for (const message of ['Your account has unlimited downloads', 'Daily newsletter', 'Check your download quota',
+  'Download limit has not been reached', 'You have not reached your daily download limit', 'File size limit exceeded']) {
+  const setup = eapiCase([{ success: 0, error: 'Session expired', message }, fixture('eapi-file-success.json')]);
+  assert.equal((await plugin.resolveFile(selectedRelease, setup.config, setup.testHost)).format, 'epub');
+  assert.equal(setup.calls.length, 4, 'unrelated text must not block session recovery');
+}
 for (const expiresAgain of [false, true]) {
   const expired = { success: 0, error: 'session expired' };
   const setup = eapiCase([expired, expiresAgain ? expired : fixture('eapi-file-success.json')]);
@@ -714,10 +933,13 @@ for (const expiresAgain of [false, true]) {
   assert.equal(setup.calls.filter((call) => call.url.endsWith('/file')).length, 2,
     'HTTP 200 body-level file expiry retries once and stops if the renewed session also fails');
 }
-{
-  const setup = eapiCase([{ success: 0, error: 'daily download quota reached' }]);
+for (const refusal of [{ error: 'daily download quota reached' }, { message: 'Too many downloads' },
+  { message: 'Daily allowance exhausted' }, { error: 'You have reached your daily download limit.' },
+  { message: 'Download quota has been exceeded' }, { error: 'DOWNLOAD_LIMIT_REACHED' }, { error: 'Quota exceeded' },
+  { error: 'session expired', message: 'DOWNLOAD_LIMIT' }]) {
+  const setup = eapiCase([{ success: 0, ...refusal }]);
   await assert.rejects(plugin.resolveFile(selectedRelease, setup.config, setup.testHost),
-    { failure: 'error', message: 'Z-Library download limit reached' });
+    { failure: 'throttled', message: 'Z-Library download limit reached' });
   assert.equal(setup.calls.length, 2, 'download quotas do not trigger login or resolution retries');
 }
 for (const path of ['/user/login', '/book/search', '/file']) {
