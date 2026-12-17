@@ -1,5 +1,5 @@
 /** BookOrbit API v1 indexer. EAPI by default; mock mode stays available offline. */
-const VERSION = '0.1.10';
+const VERSION = '0.1.11';
 const UPDATE_CHANNEL = {"manifestUrl":"https://raw.githubusercontent.com/thetoadsage/bookorbit-zlib-plugin/main/updates/zlib.json","ed25519PublicKey":"KTEha_IggcdSW-p1rD8C3futl41KsOIZrS11OqF7R3M"}; // scripts/sign-update.mjs fills this with the publisher's public key and URL.
 const FORMATS = ['epub', 'azw3', 'mobi', 'pdf'];
 const MOCK_BOOKS = [{
@@ -13,6 +13,7 @@ const TRANSIENT_STATUS = new Set([500, 502, 503, 504]);
 const TRANSIENT_CODE = new Set(['ECONNRESET', 'EPIPE', 'EAI_AGAIN', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT']);
 const RETRY_WINDOW_MS = 8000;
 const PARTIAL_GRACE_MS = 1500;
+const FALLBACK_429_MS = 60_000;
 const MAX_COOLDOWN_MS = 60 * 60 * 1000;
 const LANGUAGE_NAMES = { en: 'english', eng: 'english', de: 'german', deu: 'german', fr: 'french', fra: 'french', es: 'spanish', spa: 'spanish', tl: 'tagalog', tgl: 'tagalog', tw: 'twi', twi: 'twi' };
 const LANGUAGE_CODES = { english: 'en', german: 'de', french: 'fr', spanish: 'es', tagalog: 'tl', twi: 'tw' };
@@ -206,7 +207,17 @@ export default {
 function configuredFormats(config) {
   return list(config.settings?.ebookFormats || FORMATS.join(',')).filter((value) => FORMATS.includes(value));
 }
+const LOGIN_LIMIT = 'Z-Library is temporarily limiting logins (HTTP 429). Try again later.';
+const SEARCH_LIMIT = 'Z-Library is temporarily limiting searches (HTTP 429). This may affect multiple users. Try again later.';
+function cooldownMessage(seconds) {
+  return 'Requests are paused. Try again in ' + seconds + (seconds === 1 ? ' second.' : ' seconds.');
+}
 function testFailure(stage, error) {
+  if (error?.failure === 'throttled') {
+    if (Number.isSafeInteger(error.cooldownSeconds)) return cooldownMessage(error.cooldownSeconds);
+    return stage === 'Login' ? LOGIN_LIMIT
+      : 'Login succeeded, but ' + SEARCH_LIMIT;
+  }
   // Only expose known failure categories or a numeric status, never upstream text.
   if (error?.failure === 'unreachable') {
     return stage === 'Login'
@@ -219,7 +230,6 @@ function testFailure(stage, error) {
   if (Number.isInteger(status) && status >= 100 && status <= 599) {
     return stage + ' returned HTTP ' + status + '. Check the Base URL.';
   }
-  if (error?.failure === 'throttled') return stage + ' was rate limited. Try again later.';
   if (error?.failure === 'timeout') return stage + ' timed out. Check the network or try again later.';
   if (stage === 'Login' && error?.failure === 'unauthorized') return 'Z-Library EAPI authentication failed';
   return stage + ' failed. Check the Base URL.';
@@ -373,17 +383,23 @@ async function login(config, host, { refresh = false, expired } = {}) {
 function checkCooldown(config, host) {
   const cooldown = cooldowns.get(config.id);
   if (!cooldown) return;
-  if (cooldown.until <= Date.now()) cooldowns.delete(config.id);
+  const remaining = cooldown.until - Date.now();
+  if (remaining <= 0) cooldowns.delete(config.id);
   else if (cooldown.root === eapiUrl(config, '/', host)) {
-    throw host.fail('throttled', 'Z-Library requested a pause. Try again later.');
+    const seconds = Math.ceil(remaining / 1000);
+    const error = host.fail('throttled', cooldownMessage(seconds));
+    error.cooldownSeconds = seconds;
+    throw error;
   }
 }
-function rememberCooldown(config, url, value) {
-  if (!value) return;
+function rememberCooldown(config, url, value, status) {
   const now = Date.now();
-  const delay = /^\d+$/.test(value) ? Number(value) * 1000
+  let delay = /^\d+$/.test(value) ? Number(value) * 1000
     : /^[A-Za-z]{3}, \d\d [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT$/.test(value) ? Date.parse(value) - now : NaN;
-  if (!(delay > 0)) return;
+  if (!(delay > 0)) {
+    if (status !== 429) return;
+    delay = FALLBACK_429_MS;
+  }
   const until = now + Math.min(delay, MAX_COOLDOWN_MS);
   const previous = cooldowns.get(config.id);
   const root = new URL('/', url).href;
@@ -449,6 +465,7 @@ async function searchPage(message, limit, query, formats, config, host, session,
 }
 async function post(config, host, path, params, session, { inspectHeaders, signal, entry } = {}) {
   const headers = { 'Content-Type': 'application/x-www-form-urlencoded', ...authHeaders(session) };
+  if (path === '/eapi/book/search') headers.source = 'BookOrbit';
   let response;
   const url = eapiUrl(config, path, host);
   const request = { method: 'POST', headers, body: new URLSearchParams(params).toString(), redirect: 'manual' };
@@ -465,12 +482,15 @@ async function post(config, host, path, params, session, { inspectHeaders, signa
     const current = sessions.get(config.id);
     if ((status === 307 || status === 429 || TRANSIENT_STATUS.has(status)) &&
         (session ? current?.generation === session.generation : current === entry)) {
-      rememberCooldown(config, url, retryAfter);
+      rememberCooldown(config, url, retryAfter, status);
     }
     if (!response.bodyUsed) void response.body?.cancel().catch(() => {});
     if (status === 401 || status === 403) throw host.fail('unauthorized', 'EAPI rejected the request');
     if (path === '/eapi/user/login' && status === 400) throw host.fail('unauthorized', 'EAPI rejected the login');
-    if (status === 429) throw host.fail('throttled', 'EAPI is rate limiting requests');
+    if (status === 429) {
+      throw host.fail('throttled', path === '/eapi/book/search' ? SEARCH_LIMIT
+        : LOGIN_LIMIT);
+    }
     const error = host.fail('error', `EAPI returned HTTP ${status}`);
     error.eapiStatus = status;
     error.transient = TRANSIENT_STATUS.has(status);
