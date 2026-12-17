@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "type": "zlib",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "sourceUrl": "https://raw.githubusercontent.com/thetoadsage/bookorbit-zlib-plugin/main/indexers/zlib/index.mjs",
-  "sha256": "3cd772a8ab895b0c28e9ccb104d812b72ae5c4404e625d369b17035e97ad1579",
-  "signature": "2Ix753gb8dbg+F0AOjjQ2TAo1rGKmKN8lSnvoOmkMe5wS6YxWr+HpILgsTMKbSDIyaL59bJIlOAZ/EFHmgrsBw=="
+  "sha256": "7e2952a340e179465020d0a7debd14940db5febd67def55983857d4fe1be851f",
+  "signature": "bMPaE3V/Rp05b2DKFh4ZlCKJS/YkpP4R040JXtH9Nnt2+eDE+oDXzFzdeXO07XsTgW1nBtxFgqs7E0J0yNt4Cw=="
 }

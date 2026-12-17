@@ -98,7 +98,7 @@ const challenge = (headers = { location: searchPath, 'set-cookie': 'challenge=fi
 }
 for (const [status, error] of [
   [307, { failure: 'error', message: 'EAPI returned HTTP 307' }],
-  [429, { failure: 'throttled', message: 'EAPI is rate limiting requests' }],
+  [429, { failure: 'throttled', message: /temporarily limiting searches .*429.*multiple users/ }],
 ]) {
   const setup = eapiCase([challenge(), challenge(undefined, status)]);
   await assert.rejects(plugin.search(titleQuery, setup.config, setup.testHost), error);
@@ -377,6 +377,30 @@ for (const code of ['ECONNRESET', 'UND_ERR_SOCKET', 'EAI_AGAIN', 'EACCES', 'ENOT
     performance.now = now;
   }
 }
+for (const value of [null, 'invalid', '0', 'Thu, 01 Jan 1970 00:00:00 GMT', '5']) {
+  const now = Date.now;
+  let clock = now();
+  const headers = value === null ? {} : { 'retry-after': value };
+  const setup = eapiCase([challenge(headers, 429), fixture('eapi-empty.json')]);
+  const search = () => plugin.search(titleQuery, setup.config, setup.testHost);
+  try {
+    Date.now = () => clock;
+    await assert.rejects(search(), { failure: 'throttled' });
+    assert.equal(setup.calls[0].headers.source, undefined);
+    assert.equal(setup.calls[1].headers.source, 'BookOrbit');
+    assert.equal((await plugin.test(setup.config, setup.testHost)).error,
+      'Requests are paused. Try again in ' + (value === '5' ? 5 : 60) + ' seconds.');
+    clock += (value === '5' ? 5000 : 60000) - 1;
+    await assert.rejects(search(), { failure: 'throttled' });
+    assert.equal(setup.calls.length, 2);
+    await assert.rejects(search(), { message: /in 1 second\.$/ });
+    clock++;
+    assert.deepEqual(await search(), []);
+    assert.equal(setup.calls.length, 3);
+  } finally {
+    Date.now = now;
+  }
+}
 for (const status of [429, 503]) {
   const now = Date.now;
   let clock = now();
@@ -387,7 +411,7 @@ for (const status of [429, 503]) {
     Date.now = () => clock;
     await assert.rejects(search(), status === 429 ? { failure: 'throttled' } : { eapiStatus: status });
     await assert.rejects(search(), { failure: 'throttled' });
-    assert.match((await plugin.test(setup.config, setup.testHost)).error, /rate limited/);
+    assert.match((await plugin.test(setup.config, setup.testHost)).error, /paused.*60 seconds/);
     assert.equal(setup.calls.length, 2, 'cooldown prevents even a new login');
     const other = eapiCase([fixture('eapi-empty.json')]);
     assert.deepEqual(await plugin.search(titleQuery, other.config, other.testHost), []);
@@ -490,8 +514,12 @@ for (const stage of [loginPath, searchPath]) {
   assert.match((await plugin.test(setup.config, setup.testHost)).error, /Login returned HTTP 500/);
   assert.equal(setup.calls.length, 1);
 }
+{
+  const setup = eapiCase([], {}, {}, 429);
+  assert.match((await plugin.test(setup.config, setup.testHost)).error, /limiting logins .*429/);
+}
 for (const [reply, expected] of [[challenge({ 'retry-after': '60' }, 503), /HTTP 503/], [challenge({}), /HTTP 307/],
-  [challenge({}, 429), /rate limited/], [{ success: 1 }, /search failed/],
+  [challenge({}, 429), /temporarily limiting searches .*429.*multiple users/], [{ success: 1 }, /search failed/],
   [{ success: 0, error: 'upstream-private-text' }, /search failed/]]) {
   const setup = eapiCase([reply]);
   // BookOrbit prefixes errors with the configured source name.
