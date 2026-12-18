@@ -1,5 +1,5 @@
 /** BookOrbit API v1 indexer. EAPI by default; mock mode stays available offline. */
-const VERSION = '0.1.11';
+const VERSION = '0.1.12';
 const UPDATE_CHANNEL = {"manifestUrl":"https://raw.githubusercontent.com/thetoadsage/bookorbit-zlib-plugin/main/updates/zlib.json","ed25519PublicKey":"KTEha_IggcdSW-p1rD8C3futl41KsOIZrS11OqF7R3M"}; // scripts/sign-update.mjs fills this with the publisher's public key and URL.
 const FORMATS = ['epub', 'azw3', 'mobi', 'pdf'];
 const MOCK_BOOKS = [{
@@ -56,12 +56,12 @@ const eapiProvider = {
       const activeSession = session;
       // A session refresh must not reset this query's server-error retry budget.
       const retry = { signal: active, retryUntil, used: false };
-      try { return await searchPage(message, limit, query, formats, config, host, activeSession, retry); }
+      try { return (await searchPage(message, limit, query, formats, config, host, activeSession, retry)).releases; }
       catch (error) {
         if (error?.failure !== 'unauthorized') throw error;
         checkSearch(config, host, active);
         session = await login(config, host, { expired: activeSession });
-        return searchPage(message, limit, query, formats, config, host, session, retry);
+        return (await searchPage(message, limit, query, formats, config, host, session, retry)).releases;
       }
     };
     if (config.settings?.isbnFirst === true) {
@@ -106,7 +106,13 @@ const eapiProvider = {
       return { success: false, error: testFailure('Login', error) };
     }
     try {
-      await searchPage('Pride and Prejudice', 1, {}, formats, config, host, session);
+      const page = await searchPage('Pride and Prejudice', 5, {}, formats, config, host, session);
+      if (!page.rawCount) {
+        return { success: false, error: 'Login succeeded, but the sample search returned no books. Check Languages and Ebook formats or try again later.' };
+      }
+      if (!page.releases.length) {
+        return { success: false, error: 'Login succeeded, but none of the sample results had a usable book record in the selected ebook formats.' };
+      }
       const allowance = session.allowance || await profileAllowance(config, host, session);
       requireCurrent(config, host, session);
       return { success: true, indexerName: 'Z-Library' + allowance };
@@ -155,7 +161,7 @@ const eapiProvider = {
     if (!FORMATS.includes(format)) throw host.fail('error', 'release has no supported file format');
     return {
       url: url.href,
-      fileName: fileName(release.title, release.author, format),
+      fileName: fileName(release.bookTitle || release.title, release.author, format),
       sizeBytes: Number.isFinite(release.sizeBytes) && release.sizeBytes >= 0 ? release.sizeBytes : null,
       format,
     };
@@ -179,10 +185,13 @@ export default {
   settingsFields: [
     { key: 'provider', type: 'string', label: 'Provider (mock or eapi)', default: 'eapi' },
     { key: 'email', type: 'string', label: 'Z-Library email', default: '' },
-    { key: 'isbnFirst', type: 'boolean', label: 'ISBN-first search', default: false, hint: 'Skip title and author search when the ISBN returns results.' },
+    { key: 'isbnFirst', type: 'boolean', label: 'Prefer ISBN matches', default: false, hint: 'Leave off for more editions (recommended). Turn on to skip title and author search when ISBN finds usable results. Requires “Search by ISBN” above.' },
+    { key: 'enhancedTitles', type: 'boolean', label: 'Enhanced release titles', default: false,
+      hint: 'Show publisher and year when available. Download filenames keep the original book title.' },
     { key: 'ebookFormats', type: 'string', label: 'Ebook formats', default: FORMATS.join(','), format: 'list', options: FORMATS, minItems: 1 },
     { key: 'languages', type: 'string', label: 'Languages', default: '', format: 'list' },
   ],
+  fetchCover,
   forget(indexerId) { sessions.delete(indexerId); cooldowns.delete(indexerId); },
   async search(query, config, host, signal) {
     if (query.mediaKind !== 'ebook') throw host.fail('unsupportedMedium', 'only ebooks are available');
@@ -213,6 +222,7 @@ function cooldownMessage(seconds) {
   return 'Requests are paused. Try again in ' + seconds + (seconds === 1 ? ' second.' : ' seconds.');
 }
 function testFailure(stage, error) {
+  if (error?.invalidSearchResponse) return 'Login succeeded, but Z-Library search failed to return a valid list of books. The API response may have changed.';
   if (error?.failure === 'throttled') {
     if (Number.isSafeInteger(error.cooldownSeconds)) return cooldownMessage(error.cooldownSeconds);
     return stage === 'Login' ? LOGIN_LIMIT
@@ -458,10 +468,16 @@ async function searchPage(message, limit, query, formats, config, host, session,
     if (isAuthFailure(data)) throw host.fail('unauthorized', 'EAPI session expired');
     throw host.fail('error', 'EAPI search failed');
   }
-  if (!Array.isArray(data?.books)) throw host.fail('error', 'EAPI search response has no books array');
+  if (!Array.isArray(data?.books)) {
+    const error = host.fail('error', 'EAPI search response has no books array');
+    error.invalidSearchResponse = true;
+    throw error;
+  }
   requireCurrent(config, host, session);
   const origin = new URL(config.baseUrl).origin;
-  return data.books.map((book) => normalizeBook(book, formats, origin)).filter(Boolean);
+  const enhanced = config.settings?.enhancedTitles === true;
+  const releases = data.books.map((book) => normalizeBook(book, formats, origin, enhanced)).filter(Boolean);
+  return { releases, rawCount: data.books.length };
 }
 async function post(config, host, path, params, session, { inspectHeaders, signal, entry } = {}) {
   const headers = { 'Content-Type': 'application/x-www-form-urlencoded', ...authHeaders(session) };
@@ -687,7 +703,63 @@ function bookPage(href, origin) {
     if (/^\/book\/\d+\/[A-Za-z0-9]+(?:\/[\p{L}\p{M}\p{N}._-]+\.html)?$/u.test(path)) return url.href;
   } catch { /* Invalid links should not discard otherwise usable books. */ }
 }
-function normalizeBook(book, formats, origin) {
+const COVER_ORIGIN = 'https://s3proxy-alp2-covers.cdn-zlib.sk';
+const MAX_COVER_BYTES = 2 * 1024 * 1024;
+
+function coverAddress(value) {
+  if (typeof value !== 'string' || value.length > 2048 || !value.startsWith(COVER_ORIGIN + '/') ||
+      /[\\?#\s\x00-\x1f\x7f]/.test(value)) return;
+  try {
+    const url = new URL(value);
+    if (url.origin === COVER_ORIGIN && url.pathname !== '/' && url.href === value) return value;
+  } catch { /* A malformed thumbnail must never discard the book. */ }
+}
+
+async function fetchCover(release, config, host) {
+  const url = coverAddress(release?.coverUrl);
+  if (!url || config.settings?.provider === 'mock') return null;
+  try {
+    // Public CDN only. Never send EAPI session headers or follow a redirect.
+    const response = await host.fetch(url, { method: 'GET', redirect: 'manual' });
+    const contentType = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+    if (response.status !== 200 || !['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(contentType) ||
+        Number(response.headers.get('content-length')) > MAX_COVER_BYTES) {
+      await response.body?.cancel();
+      return null;
+    }
+    const reader = response.body?.getReader();
+    if (!reader) return null;
+    const chunks = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_COVER_BYTES) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+    // BookOrbit independently checks the image signature before serving the bytes.
+    return size ? { bytes: Buffer.concat(chunks, size), contentType } : null;
+  } catch { return null; }
+}
+
+function displayTitle(title, book) {
+  const publisher = typeof book.publisher === 'string' ? book.publisher.trim().replace(/\s+/g, ' ') : '';
+  const year = typeof book.year === 'number' || typeof book.year === 'string' ? String(book.year).trim() : '';
+  const parts = [];
+  // BookOrbit also examines display text for language tags, ISBNs and volume hints.
+  if (/^[\p{L}\p{M} .,’'&-]{1,80}$/u.test(publisher) && /\p{L}/u.test(publisher) &&
+      !/\b(?:abridged|unabridged|volume|vol|book|part)\b/i.test(publisher) &&
+      !title.toLowerCase().includes(publisher.toLowerCase())) parts.push(publisher);
+  if (/^[12]\d{3}$/.test(year) && !title.includes(year)) parts.push(year);
+  const label = title + ' (' + parts.join(', ') + ')';
+  return parts.length && label.length <= 1000 ? label : title;
+}
+
+function normalizeBook(book, formats, origin, enhanced) {
   if (!book || typeof book !== 'object') return null;
   if (book.deleted === true || book.deleted === 1 || book.deleted === '1') return null;
   const id = String(book.id ?? '').trim();
@@ -699,9 +771,11 @@ function normalizeBook(book, formats, origin) {
   const isbn = isbnsOf(book);
   const language = languageCode(book.language);
   const infoUrl = bookPage(book.href, origin);
+  const coverUrl = coverAddress(book.cover);
   const sizeBytes = unsignedInteger(book.filesize) ?? parseSize(book.sizeBytes ?? book.filesizeString ?? book.size);
   return {
-    guid: `${id}:${hash}`, title, bookTitle: title, format, sizeBytes,
+    guid: `${id}:${hash}`, title: enhanced ? displayTitle(title, book) : title, bookTitle: title, format, sizeBytes,
+    ...(coverUrl ? { coverUrl } : {}),
     ...(infoUrl ? { infoUrl } : {}),
     seeders: null, leechers: null, primaryFileCount: 1,
     ...(author ? { author } : {}), ...(isbn ? { isbn } : {}),

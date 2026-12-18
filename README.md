@@ -59,7 +59,7 @@ The screenshot shows the previous default, `https://z-lib.gd`. New sources use `
 
 </details>
 
-Select **Test connection** on the saved source to verify login and run a one-result search. The test shows your remaining daily downloads when available. It never requests a download link. Browser installation and signed updates take effect without a restart.
+Select **Test connection** on the saved source to verify login and check up to five results for *Pride and Prejudice* using your language and format settings. The test shows your remaining daily downloads when available. It never requests a download link. Browser installation and signed updates take effect without a restart.
 
 ### Z-Library mirrors
 
@@ -79,25 +79,40 @@ Click a linked title to review the book before downloading. Titles are linked on
 | --- | --- | --- |
 | Provider | `eapi` | Use `mock` for offline testing. |
 | Base URL | `https://z-lib.sk` | HTTPS address of the EAPI service. |
-| ISBN-first search | Off | Skip title/author searching when the ISBN returns usable results. |
+| Prefer ISBN matches | Off | Enable to skip the title and author search when ISBN finds usable results. Requires BookOrbit’s **Search by ISBN**. |
+| Enhanced release titles | Off | Add publisher and year to release names when available. The download filename keeps the original book title. |
 | Ebook formats | `epub,azw3,mobi,pdf` | Formats to search for; select at least one. |
 | Languages | Empty | Language names or codes. Overrides the request's language when set. |
 
 The **Languages** setting accepts names and ISO codes such as `Portuguese`, `pt`, `por`, `pt-BR`, or `zh-Hans`. Regional and script tags use the base language. Unrecognized filter values pass through to the provider; unrecognized result languages remain unstated.
 
+## Choosing your search settings
+
+For the widest selection of editions and formats, leave **Search by ISBN** on in BookOrbit and **Prefer ISBN matches** off in Z-Library.
+
+| Search by ISBN (BookOrbit) | Prefer ISBN matches (Z-Library) | How Z-Library searches |
+|---|---|---|
+| On | Off | **Recommended.** Search by ISBN and by title and author at the same time. |
+| On | On | Try ISBN first. Search by title and author only if the ISBN search returns no usable results. This can reduce API requests. |
+| Off | Either | Search by title and author only. Try this if ISBN searches consistently return the wrong book. |
+
+If the request has no ISBN, the plugin searches by title and author regardless of either setting. **Prefer ISBN matches** was previously called **ISBN-first search**. Your saved preference carries over.
+
 ## How search works
 
-By default, the plugin searches **ISBN and title/author together**. This can find other editions or formats that an ISBN-only search misses. Duplicate records are combined, and both searches contribute candidates to a list of up to 50 results. BookOrbit handles the final match scoring and ranking.
+In combined mode, the plugin merges duplicates and includes candidates from both searches in a list of up to 50 results. BookOrbit scores and ranks the results. **Prefer ISBN matches** changes which searches run, without changing how BookOrbit ranks matches.
 
-- Enable **ISBN-first search** to search by ISBN first and use title/author only when no usable ISBN results are found.
-- Disable BookOrbit's **Search by ISBN** for this source to search by title/author only.
-- BookOrbit may still display **“searched the ISBN”** when the plugin searched both ways. That label describes the query passed to the plugin.
+BookOrbit may still display **“searched the ISBN”** when the plugin searched both ways. That label describes the query passed to the plugin.
 
 Combined mode starts up to two searches, one for ISBN and one for title and author. If one fails before BookOrbit's overall deadline, results from the other are retained with a generic log warning. A failure with no results remains an error.
+
+BookOrbit can show cover thumbnails in the release picker. It requests images on demand from the supported Z-Library cover host without sending your login details. Missing covers do not prevent a grab.
 
 File sizes are included when available. The plugin requests a fresh download link when you grab a release.
 
 ### Connection errors
+
+If login works but the sample search returns no books, **Test connection** reports that separately from a response with no usable records. A narrow language or format filter may exclude the sample. Try a normal search for a book in your selected language before changing settings. An ordinary search with no matches still returns an empty list.
 
 Search and **Test connection** retry a failed search query once for HTTP 500, 502, 503 or 504 and temporary network errors such as connection resets. The plugin waits 350–650 ms and starts the retry only within the first eight seconds of the search. Login and download requests get no automatic network retries.
 

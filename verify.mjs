@@ -21,7 +21,10 @@ assert.equal(plugin.settingsFields.find((field) => field.key === 'provider').def
 assert.equal(plugin.requiresCredential, true);
 assert.deepEqual(plugin.mediaKinds, ['ebook']);
 assert.equal(plugin.supportsIsbnSearch, true);
-assert.equal(plugin.settingsFields.find((field) => field.key === 'isbnFirst').default, false);
+const isbnPreference = plugin.settingsFields.find((field) => field.key === 'isbnFirst');
+assert.equal(isbnPreference.default, false);
+assert.equal(isbnPreference.label, 'Prefer ISBN matches');
+assert.match(isbnPreference.hint, /Search by ISBN/);
 assert.deepEqual(plugin.settingsFields.find((field) => field.key === 'ebookFormats').options, ['epub', 'azw3', 'mobi', 'pdf']);
 
 for (const name of ['search-isbn.json', 'search-title.json', 'empty.json']) {
@@ -75,6 +78,74 @@ function eapiCase(searchReplies, loginReply = fixture('eapi-login.json'), loginH
 }
 const titleQuery = fixture('search-title.json').query;
 const searchPath = '/eapi/book/search';
+assert.equal(plugin.settingsFields.find(field => field.key === 'enhancedTitles').default, false);
+const cdn = 'https://s3proxy-alp2-covers.cdn-zlib.sk';
+const sampleBook = { ...fixture('eapi-isbn.json').books[0], publisher: 'Penguin Classics', year: 2003,
+  edition: 'Abridged Volume 2', cover: cdn + '/books/123.jpg' };
+for (const enhancedTitles of [false, true]) {
+  const setup = eapiCase([{ success: 1, books: [sampleBook] }, fixture('eapi-file-success.json')]);
+  setup.config.settings.enhancedTitles = enhancedTitles;
+  const [row] = await plugin.search(titleQuery, setup.config, setup.testHost);
+  assert.equal(row.title, sampleBook.title + (enhancedTitles ? ' (Penguin Classics, 2003)' : ''));
+  assert.equal(row.bookTitle, sampleBook.title);
+  assert.equal(row.coverUrl, sampleBook.cover);
+  assert.equal(setup.calls.length, 2, 'no eager image fetch');
+  const file = await plugin.resolveFile(row, setup.config, setup.testHost);
+  assert.equal(file.fileName, 'Pride and Prejudice - Jane Austen.epub');
+}
+for (const [publisher, year, suffix] of [
+  ['[FRA] Abridged', '2003', ' (2003)'], ['Volume 2', 0, ''], ['Pride', 'bad', ''],
+  ['Éditions  du Seuil', null, ' (Éditions du Seuil)'], ['Private URL https://example.invalid', 2000, ' (2000)'],
+]) {
+  const setup = eapiCase([{ success: 1, books: [{ ...sampleBook, publisher, year }] }]);
+  setup.config.settings.enhancedTitles = true;
+  const [row] = await plugin.search(titleQuery, setup.config, setup.testHost);
+  assert.equal(row.title, sampleBook.title + suffix);
+}
+for (const cover of [null, '/local', cdn + '.example.invalid/a', cdn + '/a?t=private', cdn + '/a#token',
+  cdn + '/a/../b', cdn.replace('https:', 'http:') + '/a', cdn.replace('//', '//user@') + '/a', 'https://127.0.0.1/a']) {
+  const setup = eapiCase([{ success: 1, books: [{ ...sampleBook, cover }] }]);
+  const [row] = await plugin.search(titleQuery, setup.config, setup.testHost);
+  assert.equal(row.coverUrl, undefined);
+  assert.equal(await plugin.fetchCover({ coverUrl: cover }, setup.config, setup.testHost), null);
+  assert.equal(setup.calls.length, 2);
+}
+{
+  const headers = { 'content-type': 'image/jpeg' };
+  const bytes = Uint8Array.of(255, 216, 255, 217);
+  const replies = [new Response(bytes, { headers }), new Response(null, { status: 302, headers: { location: 'https://example.invalid' } }),
+    new Response('html'), new Response(bytes, { headers: { ...headers, 'content-length': '2097153' } }),
+    new Response(new Uint8Array(2097153), { headers }), new Response(null, { headers }), new Error('private detail')];
+  const setup = eapiCase([]);
+  let calls = 0;
+  setup.testHost.fetch = async (url, init) => {
+    assert.equal(url, sampleBook.cover);
+    assert.deepEqual(init, { method: 'GET', redirect: 'manual' });
+    const reply = replies[calls++];
+    if (reply instanceof Error) throw reply;
+    return reply;
+  };
+  const load = () => plugin.fetchCover({ coverUrl: sampleBook.cover }, setup.config, setup.testHost);
+  const image = await load();
+  assert.equal(image.contentType, 'image/jpeg');
+  assert.deepEqual([...image.bytes], [...bytes]);
+  for (let i = 1; i < replies.length; i++) assert.equal(await load(), null);
+  assert.equal(calls, replies.length);
+  assert.deepEqual(setup.logs, []);
+}
+for (const [reply, message] of [
+  [fixture('eapi-empty.json'), /sample search returned no books/],
+  [{ success: 1, books: [{ ...sampleBook, extension: 'pdf' }] }, /none of the sample results/],
+  [{ success: 1, books: [{ ...sampleBook, hash: '' }] }, /none of the sample results/],
+  [{ success: 1, books: null }, /valid list of books/],
+]) {
+  const setup = eapiCase([reply]);
+  setup.config.settings.ebookFormats = 'epub';
+  const outcome = await plugin.test(setup.config, setup.testHost);
+  assert.equal(outcome.success, false);
+  assert.match(outcome.error, message);
+  assert.equal(setup.calls.length, 2);
+}
 const loginPath = '/eapi/user/login';
 const challenge = (headers = { location: searchPath, 'set-cookie': 'challenge=fixture-token; Path=/; HttpOnly' },
   status = 307) => new Response('fixture redirect body', { status, headers });
@@ -248,13 +319,13 @@ function deferred() {
 }
 {
   const profile = { success: 1, user: { downloads_limit: '10', downloads_today: 3 } };
-  const setup = eapiCase([fixture('eapi-empty.json'), profile]);
+  const setup = eapiCase([fixture('eapi-text.json'), profile]);
   setup.config.settings.ebookFormats = 'pdf';
   assert.deepEqual(await plugin.test(setup.config, setup.testHost),
     { success: true, indexerName: 'Z-Library (7 of 10 downloads remaining today)' });
   assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath, searchPath, '/eapi/user/profile']);
   const params = new URLSearchParams(setup.calls[1].body);
-  assert.equal(params.get('limit'), '1');
+  assert.equal(params.get('limit'), '5');
   assert.deepEqual(params.getAll('extensions[]'), ['pdf']);
   assert.equal(setup.calls[2].method, 'GET');
   assert.equal(setup.calls[2].redirect, 'manual');
@@ -263,19 +334,19 @@ function deferred() {
 {
   const login = fixture('eapi-login.json');
   Object.assign(login.user, { downloads_limit: 10, downloads_today: '11' });
-  const setup = eapiCase([challenge(), fixture('eapi-empty.json')], login);
+  const setup = eapiCase([challenge(), fixture('eapi-text.json')], login);
   assert.deepEqual(await plugin.test(setup.config, setup.testHost),
     { success: true, indexerName: 'Z-Library (0 of 10 downloads remaining today)' });
   assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath, searchPath, searchPath]);
 }
 for (const profile of [challenge({}, 404), { success: 1, user: { downloads_limit: '10', downloads_today: '' } },
   { success: 0 }, new Response('invalid')]) {
-  const setup = eapiCase([fixture('eapi-empty.json'), profile]);
+  const setup = eapiCase([fixture('eapi-text.json'), profile]);
   assert.deepEqual(await plugin.test(setup.config, setup.testHost), { success: true, indexerName: 'Z-Library' });
 }
 {
   const failed = challenge({}, 500);
-  const setup = eapiCase([challenge(), failed, challenge(), fixture('eapi-empty.json'), {}]);
+  const setup = eapiCase([challenge(), failed, challenge(), fixture('eapi-text.json'), {}]);
   assert.equal((await plugin.test(setup.config, setup.testHost)).success, true);
   assert.equal(failed.bodyUsed, true);
   assert.equal(setup.calls.length, 6, 'login, two searches with scoped redirects, profile');
@@ -990,11 +1061,11 @@ for (const input of [null, '', 'zzz', 'not_a_code', 'unknown language']) {
   assert.equal(results[1].isbn, undefined, 'optional ISBN missing');
 }
 {
-  const setup = eapiCase([fixture('eapi-empty.json'), {}], { success: 1 }, { 'set-cookie': 'remix_userid=fixture-user; Path=/, remix_userkey=fixture-key; Path=/' });
+  const setup = eapiCase([fixture('eapi-text.json'), {}], { success: 1 }, { 'set-cookie': 'remix_userid=fixture-user; Path=/, remix_userkey=fixture-key; Path=/' });
   assert.equal((await plugin.test(setup.config, setup.testHost)).success, true, 'response cookie session fallback');
 }
 {
-  const setup = eapiCase([fixture('eapi-empty.json'), {}], { success: 1, user: { id: '', remix_userkey: '' } },
+  const setup = eapiCase([fixture('eapi-text.json'), {}], { success: 1, user: { id: '', remix_userkey: '' } },
     { 'set-cookie': 'remix_userid=fixture-user; Path=/, remix_userkey=fixture-key; Path=/' });
   assert.equal((await plugin.test(setup.config, setup.testHost)).success, true, 'empty JSON session values use cookie fallback');
 }
@@ -1093,7 +1164,7 @@ for (const reply of [challenge(), fixture('eapi-empty.json')]) {
   assert.equal(setup.calls.length, 2, 'no redirect retry or profile lookup after forget');
 }
 {
-  const setup = eapiCase([fixture('eapi-empty.json'), { success: 1, user: { downloads_limit: 10, downloads_today: 3 } }]);
+  const setup = eapiCase([fixture('eapi-text.json'), { success: 1, user: { downloads_limit: 10, downloads_today: 3 } }]);
   const fetch = setup.testHost.fetch;
   setup.testHost.fetch = async (url, init) => {
     const response = await fetch(url, init);
