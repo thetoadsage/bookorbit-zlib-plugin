@@ -63,13 +63,29 @@ Select **Test connection** on the saved source to verify login and check up to f
 
 ### Z-Library mirrors
 
-You can use any trusted Z-Library mirror that supports EAPI over HTTPS. Enter just the base address, without `/eapi` or a login path.
+Choose a domain that supports EAPI over HTTPS. Enter only the base address in **Base URL**, without `/eapi` or a login path.
+
+**Verify the domain before signing in.** The plugin sends your login details to that address. If you see a certificate warning, choose another verified domain.
+
+**Main domains**
 
 - `https://z-lib.sk` (default)
-- `https://z-lib.gd`
 - `https://z-library.sk`
+- `https://z-library.im`
+- `https://z-lib.fm`
 
-Updating the plugin leaves your saved **Base URL** unchanged. Mirror availability varies by region. If a mirror is unreachable, change **Base URL**, select **Save**, then run **Test connection** again. Verify the domain before using it because the plugin sends your login details to that address.
+**Mirrors**
+
+- `https://1lib.sk`
+- `https://z-lib.gd`
+- `https://z-lib.gl`
+- `https://z-lib.by`
+- `https://z-library.website`
+- `https://zlib.bz`
+- `https://z-library.qa`
+- `https://z-library.ec`
+
+Availability varies by region and can change over time. To switch domains, change **Base URL**, select **Save**, then run **Test connection**. Updating the plugin leaves your saved address unchanged.
 
 Click a linked title to review the book before downloading. Titles are linked only when Z-Library supplies a valid book page on your configured mirror.
 
