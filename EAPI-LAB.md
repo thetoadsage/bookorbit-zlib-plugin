@@ -53,3 +53,36 @@ Review schema names before sharing reports.
 
 Exit 0 means the core smoke checks passed and requested deep probes returned success.
 Exit 1 flags an anomaly or incomplete run. Exit 2 indicates a setup or execution error.
+
+## Survey metadata across books
+
+With the same trusted environment configured, run the survey separately.
+
+```sh
+node scripts/eapi-corpus.mjs --live > live-response-corpus.json
+node --test scripts/eapi-corpus.test.mjs scripts/eapi-lab.test.mjs
+```
+
+This survey uses the current plugin with a fixed title builder, four ebook formats
+and a 20-result limit. It requests 15 searches in sequence, including French and
+Spanish translations, known series positions, textbooks, edition and volume
+examples, equivalent ISBN-10 and ISBN-13 queries, and a negative control.
+It waits two seconds between requests. The plugin can retry transient search
+failures. A 429 or Retry-After stops further requests. Exit 1 means a stopped
+survey or unexpected empty or nonempty result. Inspect requests for the failing
+stage before repeating. Exit 2 signals an execution or configuration error.
+
+Each row summarizes the raw page. ISBN counts use the plugin's normalized output.
+Equivalent valid ISBNs count once per record in multipleDistinctIsbns.
+distinctAccepted counts each accepted plugin GUID once across the survey,
+using its first appearance. This measures releases, not unique works.
+The series checks look for a known name fragment and compare numeric volume to
+the expected position. A search can include companion books and other editions,
+so mismatches are leads for review. Scores describe numeric ranges only.
+
+The survey samples up to four distinct titles missing an identifier and checks
+whether their detail responses fill any empty fields. It never follows cover
+links or resolves files. Cover categories indicate URL shape, not availability.
+The report contains the fixed test terms, aggregate counts and timings. The
+configured account, live book titles, identifiers, URLs and raw records stay
+out of the output. Keep reports local.
