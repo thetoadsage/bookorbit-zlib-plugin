@@ -77,6 +77,31 @@ function eapiCase(searchReplies, loginReply = fixture('eapi-login.json'), loginH
   return { calls, logs, config, testHost };
 }
 const titleQuery = fixture('search-title.json').query;
+// BookOrbit shares one deadline across the ISBN, title/author and title-only attempts.
+for (const isbnFirst of [false, true]) {
+  const setup = eapiCase([fixture('eapi-empty.json'), fixture('eapi-empty.json'), fixture('eapi-text.json')]);
+  setup.config.settings.isbnFirst = isbnFirst;
+  const signal = new AbortController().signal;
+  const search = query => plugin.search(query, { ...setup.config }, setup.testHost, signal);
+  assert.deepEqual(await search({ ...titleQuery, isbn13: '9780141439518' }), []);
+  assert.deepEqual(await search(titleQuery), []);
+  assert.equal((await search({ ...titleQuery, author: null })).length, 2);
+  assert.deepEqual(setup.calls.slice(1).map(call => new URLSearchParams(call.body).get('message')),
+    ['9780141439518', 'Pride and Prejudice Jane Austen', 'Pride and Prejudice']);
+}
+for (const change of ['deadline', 'limit', 'language', 'format', 'forget', 'no signal']) {
+  const setup = eapiCase([fixture('eapi-empty.json'), fixture('eapi-empty.json'), fixture('eapi-text.json')]);
+  const signal = change === 'no signal' ? undefined : new AbortController().signal;
+  const { config, testHost } = setup;
+  await plugin.search({ ...titleQuery, isbn13: '9780141439518' }, config, testHost, signal);
+  const next = { ...titleQuery };
+  if (change === 'limit') next.limit++;
+  if (change === 'language') config.settings.languages = 'french';
+  if (change === 'format') config.settings.ebookFormats = 'epub';
+  if (change === 'forget') plugin.forget(config.id);
+  const results = await plugin.search(next, config, testHost, change === 'deadline' ? new AbortController().signal : signal);
+  assert.ok(results.length, change);
+}
 const searchPath = '/eapi/book/search';
 assert.equal(plugin.settingsFields.find(field => field.key === 'enhancedTitles').default, false);
 const cdn = 'https://s3proxy-alp2-covers.cdn-zlib.sk';
