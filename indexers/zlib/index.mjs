@@ -1,5 +1,5 @@
 /** BookOrbit API v1 indexer. EAPI by default; mock mode stays available offline. */
-const VERSION = '0.1.12';
+const VERSION = '0.1.13';
 const UPDATE_CHANNEL = {"manifestUrl":"https://raw.githubusercontent.com/thetoadsage/bookorbit-zlib-plugin/main/updates/zlib.json","ed25519PublicKey":"KTEha_IggcdSW-p1rD8C3futl41KsOIZrS11OqF7R3M"}; // scripts/sign-update.mjs fills this with the publisher's public key and URL.
 const FORMATS = ['epub', 'azw3', 'mobi', 'pdf'];
 const MOCK_BOOKS = [{
@@ -9,6 +9,7 @@ const MOCK_BOOKS = [{
 }];
 const sessions = new Map(); // remix values stay in this process
 const cooldowns = new Map();
+const emptyFallbacks = new WeakMap();
 const TRANSIENT_STATUS = new Set([500, 502, 503, 504]);
 const TRANSIENT_CODE = new Set(['ECONNRESET', 'EPIPE', 'EAI_AGAIN', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT']);
 const RETRY_WINDOW_MS = 8000;
@@ -52,6 +53,18 @@ const eapiProvider = {
     const limit = Math.min(50, Math.max(1, query.limit || 20));
     const isbn = cleanIsbn(query.isbn13);
     const text = host.buildSearchText(query).trim();
+    // BookOrbit retries an empty ISBN search without the ISBN under the same deadline.
+    // Consume only the next identical text fallback, never a separate search or a failure.
+    const fallbackKey = signal && text && JSON.stringify([text, limit, formats, config.settings?.languages || query.language || '']);
+    const previous = emptyFallbacks.get(signal);
+    emptyFallbacks.delete(signal);
+    if (!isbn && previous?.generation === session.generation && previous.key === fallbackKey) return [];
+    const finish = (releases) => {
+      if (isbn && fallbackKey && !releases.length) {
+        emptyFallbacks.set(signal, { generation: session.generation, key: fallbackKey });
+      }
+      return releases;
+    };
     const search = async (message) => {
       const activeSession = session;
       // A session refresh must not reset this query's server-error retry budget.
@@ -67,7 +80,7 @@ const eapiProvider = {
     if (config.settings?.isbnFirst === true) {
       let releases = isbn ? await cancellable(search(isbn), active, host) : [];
       if (!releases.length && text && text !== isbn) releases = await cancellable(search(text), active, host);
-      return mergeReleases([releases], limit);
+      return finish(mergeReleases([releases], limit));
     }
     const messages = [...new Set([isbn, text].filter(Boolean))];
     // API v1 gives us an abort signal, not the host's remaining time. Once
@@ -93,7 +106,7 @@ const eapiProvider = {
     // An error must not masquerade as an empty search, but one failed query need not discard books.
     if (failures.length && !releases.length) throw failures[0].reason;
     if (failures.length) host.logger.warn(`[zlib.search] partial results; failed queries=${failures.length}`);
-    return releases;
+    return finish(releases);
   },
   async test(config, host) {
     const formats = configuredFormats(config);
