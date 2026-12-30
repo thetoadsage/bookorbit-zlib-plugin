@@ -1,5 +1,5 @@
 /** BookOrbit API v1 indexer. EAPI by default; mock mode stays available offline. */
-const VERSION = '0.1.13';
+const VERSION = '0.1.14';
 const UPDATE_CHANNEL = {"manifestUrl":"https://raw.githubusercontent.com/thetoadsage/bookorbit-zlib-plugin/main/updates/zlib.json","ed25519PublicKey":"KTEha_IggcdSW-p1rD8C3futl41KsOIZrS11OqF7R3M"}; // scripts/sign-update.mjs fills this with the publisher's public key and URL.
 const FORMATS = ['epub', 'azw3', 'mobi', 'pdf'];
 const MOCK_BOOKS = [{
@@ -14,6 +14,7 @@ const TRANSIENT_STATUS = new Set([500, 502, 503, 504]);
 const TRANSIENT_CODE = new Set(['ECONNRESET', 'EPIPE', 'EAI_AGAIN', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT']);
 const RETRY_WINDOW_MS = 8000;
 const PARTIAL_GRACE_MS = 1500;
+const QUOTA_PAUSE_MS = 5 * 60 * 1000; // Local backoff, not an estimate of the daily reset.
 const FALLBACK_429_MS = 60_000;
 const MAX_COOLDOWN_MS = 60 * 60 * 1000;
 const LANGUAGE_NAMES = { en: 'english', eng: 'english', de: 'german', deu: 'german', fr: 'french', fra: 'french', es: 'spanish', spa: 'spanish', tl: 'tagalog', tgl: 'tagalog', tw: 'twi', twi: 'twi' };
@@ -137,13 +138,13 @@ const eapiProvider = {
   async resolveFile(release, config, host) {
     const match = /^(\d+):([A-Za-z0-9]+)$/.exec(release?.guid ?? '');
     if (!match) throw host.fail('error', 'release is missing a valid Z-Library book ID or hash');
-    let session = await login(config, host);
+    let session = await fileLogin(config, host);
     const path = `/eapi/book/${match[1]}/${match[2]}/file`;
     let data;
     try { data = await getFileResponse(config, host, path, session); }
     catch (error) {
       if (error?.failure !== 'unauthorized') throw error;
-      session = await login(config, host, { expired: session });
+      session = await fileLogin(config, host, session);
       data = await getFileResponse(config, host, path, session);
     }
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
@@ -378,7 +379,7 @@ async function login(config, host, { refresh = false, expired } = {}) {
     refresh = cached.session === expired;
   }
   if (sameConfig && (cached.pending || !refresh)) return cached.pending ?? cached.session;
-  const generation = sameConfig ? cached.generation : Symbol();
+  const generation = sameConfig ? cached.generation : { quotaUntil: 0 };
   const entry = { credential: password, email, baseUrl: config.baseUrl, generation };
   entry.pending = (async () => {
     let responseHeaders;
@@ -403,14 +404,30 @@ async function login(config, host, { refresh = false, expired } = {}) {
     delete entry.pending;
   }
 }
-function checkCooldown(config, host) {
+// BookOrbit retries automated 'throttled' grabs after 500 ms. Keep shared
+// login/search failures intact and classify the refusal only for the grab.
+async function fileLogin(config, host, expired) {
+  checkFileCooldown(config, host, expired);
+  try { return await login(config, host, { expired }); }
+  catch (error) {
+    if (error?.failure === 'throttled') throw host.fail('error', LOGIN_LIMIT);
+    throw error;
+  }
+}
+function checkFileCooldown(config, host, session) {
+  checkCooldown(config, host, 'error');
+  if (session && session.generation.quotaUntil > Date.now()) {
+    throw host.fail('error', 'Z-Library download limit reached');
+  }
+}
+function checkCooldown(config, host, failure = 'throttled') {
   const cooldown = cooldowns.get(config.id);
   if (!cooldown) return;
   const remaining = cooldown.until - Date.now();
   if (remaining <= 0) cooldowns.delete(config.id);
   else if (cooldown.root === eapiUrl(config, '/', host)) {
     const seconds = Math.ceil(remaining / 1000);
-    const error = host.fail('throttled', cooldownMessage(seconds));
+    const error = host.fail(failure, cooldownMessage(seconds));
     error.cooldownSeconds = seconds;
     throw error;
   }
@@ -548,10 +565,11 @@ function transportFailure(error, host, readingBody = false) {
 // Only retry the original request. Never send credentials to a redirect target.
 async function fetchWithScopedRetry(host, url, request, operation, config, session, signal) {
   if (operation === 'search') checkSearch(config, host, signal);
+  else checkFileCooldown(config, host, session);
   requireCurrent(config, host, session);
   const response = await host.fetch(url, request);
   if (response.status !== 307) return response;
-  if (operation === 'search' && response.headers.has('retry-after')) return response;
+  if (response.headers.has('retry-after')) return response;
   const cookies = redirectCookies(response.headers, url);
   await response.body?.cancel();
   if (!cookies.length) {
@@ -561,6 +579,7 @@ async function fetchWithScopedRetry(host, url, request, operation, config, sessi
   const headers = { ...request.headers, Cookie: [request.headers.Cookie, ...cookies].filter(Boolean).join('; ') };
   requireCurrent(config, host, session);
   if (operation === 'search') checkSearch(config, host, signal);
+  else checkFileCooldown(config, host, session);
   const retry = await host.fetch(url, { ...request, headers });
   if (retry.status === 307) {
     await retry.body?.cancel();
@@ -649,9 +668,10 @@ function downloadQuotaReached(value) {
     /\b(?:reached|exceeded|exhausted) (?:your |the )?(?:daily (?:download )?|download )(?:limit|quota|allowance)\b/.test(text);
 }
 async function getFileResponse(config, host, path, session) {
+  const url = eapiUrl(config, path, host);
   let response;
   try {
-    response = await fetchWithScopedRetry(host, eapiUrl(config, path, host), {
+    response = await fetchWithScopedRetry(host, url, {
       method: 'GET', headers: authHeaders(session), redirect: 'manual',
     }, 'resolve', config, session);
   } catch (error) {
@@ -659,21 +679,31 @@ async function getFileResponse(config, host, path, session) {
     if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw host.fail('timeout', 'Z-Library file request timed out');
     throw host.fail('unreachable', 'Z-Library file endpoint could not be reached');
   }
-  if (response.status === 401 || response.status === 403) throw host.fail('unauthorized', 'Z-Library rejected the session');
-  if (response.status === 404 || response.status === 410) throw host.fail('error', 'book is no longer available');
-  if (response.status === 429) throw host.fail('throttled', 'Z-Library is rate limiting requests');
-  if (!response.ok) throw host.fail('error', `Z-Library file endpoint returned HTTP ${response.status}`);
+  const { status } = response;
+  const rejected = status === 401 || status === 403;
+  if (!response.ok && !rejected) {
+    if (!response.bodyUsed) void response.body?.cancel().catch(() => {});
+    if ((status === 307 || status === 429 || TRANSIENT_STATUS.has(status)) &&
+        sessions.get(config.id)?.generation === session.generation) {
+      rememberCooldown(config, url, response.headers.get('retry-after'), status);
+    }
+    if (status === 404 || status === 410) throw host.fail('error', 'book is no longer available');
+    if (status === 429) throw host.fail('error', 'Z-Library is rate limiting requests (HTTP 429). Try again later.');
+    throw host.fail('error', `Z-Library file endpoint returned HTTP ${status}`);
+  }
   let data;
   try { data = await response.json(); }
-  catch { throw host.fail('error', 'unexpected file-resolution response'); }
-  requireCurrent(config, host, session);
-  if (data?.success === 0) {
-    // Check quota before expiry so a quota refusal never spends another request.
-    if ([data.error, data.message].some(downloadQuotaReached)) {
-      throw host.fail('throttled', 'Z-Library download limit reached');
-    }
-    if (isAuthFailure(data)) throw host.fail('unauthorized', 'Z-Library session expired');
+  catch {
+    if (!rejected) throw host.fail('error', 'unexpected file-resolution response');
   }
+  requireCurrent(config, host, session);
+  // A quota refusal can accompany an auth error. Never renew for that refusal.
+  if ((rejected || data?.success === 0) && [data?.error, data?.message].some(downloadQuotaReached)) {
+    session.generation.quotaUntil = Date.now() + QUOTA_PAUSE_MS;
+    throw host.fail('error', 'Z-Library download limit reached');
+  }
+  if (rejected) throw host.fail('unauthorized', 'Z-Library rejected the session');
+  if (data?.success === 0 && isAuthFailure(data)) throw host.fail('unauthorized', 'Z-Library session expired');
   return data;
 }
 const graphemes = typeof globalThis.Intl?.Segmenter === 'function'

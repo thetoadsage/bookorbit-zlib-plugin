@@ -124,15 +124,17 @@ Combined mode starts up to two searches, one for ISBN and one for title and auth
 
 BookOrbit can show cover thumbnails in the release picker. It requests images on demand from the supported Z-Library cover host without sending your login details. Missing covers do not prevent a grab.
 
-File sizes are included when available. The plugin requests a fresh download link when you grab a release.
+File sizes are included when available. BookOrbit can request a download link during inspection and reuse it for an immediate grab.
 
 ### Connection errors
 
 If login works but the sample search returns no books, **Test connection** reports that separately from a response with no usable records. A narrow language or format filter may exclude the sample. Try a normal search for a book in your selected language before changing settings. An ordinary search with no matches still returns an empty list.
 
-Search and **Test connection** retry a failed search query once for HTTP 500, 502, 503 or 504 and temporary network errors such as connection resets. The plugin waits 350–650 ms and starts the retry only within the first eight seconds of the search. Login and download requests get no automatic network retries.
+Search and **Test connection** retry a failed search query once for HTTP 500, 502, 503 or 504 and temporary network errors such as connection resets. The plugin waits 350–650 ms and starts the retry only within the first eight seconds of the search. The plugin does not retry login or file resolution on network errors. BookOrbit may retry an automated grab after a timeout or connection failure.
 
-The plugin skips retries on HTTP 429. A `Retry-After` header also prevents immediate retries on the server errors above and on HTTP 307 during search. A valid delay in seconds or an HTTP date pauses new searches and connection tests for that source and mirror in memory for up to one hour. Other sources remain available.
+The plugin skips retries on HTTP 429. A `Retry-After` header also prevents immediate retries on the server errors above and on HTTP 307. A valid delay in seconds or an HTTP date pauses new searches, connection tests and file resolution for that source and mirror in memory for up to one hour. HTTP 429 without a usable delay pauses requests for one minute.
+
+An explicit download quota refusal pauses file resolution for five minutes while searches remain available. This local pause does not predict when Z-Library resets the allowance. **Test connection** shows the allowance reported by your account when available. The plugin sets no daily limit.
 
 When either the ISBN or title and author query finds books, the plugin waits up to 1.5 seconds for the other query before returning the available results. BookOrbit's own deadline can end the search earlier. If one query fails and the other finds nothing, the plugin reports the failure.
 
