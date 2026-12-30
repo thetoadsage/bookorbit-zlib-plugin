@@ -343,11 +343,11 @@ function deferred() {
   return { promise, resolve };
 }
 {
-  const profile = { success: 1, user: { downloads_limit: '10', downloads_today: 3 } };
+  const profile = { success: 1, user: { downloads_limit: '50', downloads_today: 12 } };
   const setup = eapiCase([fixture('eapi-text.json'), profile]);
   setup.config.settings.ebookFormats = 'pdf';
   assert.deepEqual(await plugin.test(setup.config, setup.testHost),
-    { success: true, indexerName: 'Z-Library (7 of 10 downloads remaining today)' });
+    { success: true, indexerName: 'Z-Library (38 of 50 downloads remaining today)' });
   assert.deepEqual(setup.calls.map((call) => new URL(call.url).pathname), [loginPath, searchPath, '/eapi/user/profile']);
   const params = new URLSearchParams(setup.calls[1].body);
   assert.equal(params.get('limit'), '5');
@@ -1222,7 +1222,7 @@ for (const refusal of [{ error: 'daily download quota reached' }, { message: 'To
   { error: 'session expired', message: 'DOWNLOAD_LIMIT' }]) {
   const setup = eapiCase([{ success: 0, ...refusal }]);
   await assert.rejects(plugin.resolveFile(selectedRelease, setup.config, setup.testHost),
-    { failure: 'throttled', message: 'Z-Library download limit reached' });
+    { failure: 'error', message: 'Z-Library download limit reached' });
   assert.equal(setup.calls.length, 2, 'download quotas do not trigger login or resolution retries');
 }
 for (const path of ['/user/login', '/book/search', '/file']) {
@@ -1255,6 +1255,131 @@ for (const path of ['/user/login', '/book/search', '/file']) {
   assert.equal(setup.logs.some((line) => /fixture-session-key|fixture-password|download\.example/.test(line)), false);
 }
 const filePath = '/eapi/book/101/AbC123/file';
+// Mirror BookOrbit v3.14.0 RequestFulfillmentService.withTransientRetry:
+// automated source failures get one retry after 500 ms, before failover.
+// Use a virtual delay and count invocations as well as provider requests.
+async function automatedGrab(resolve, delays) {
+  try { return await resolve(); }
+  catch (error) {
+    if (!['throttled', 'timeout', 'unreachable'].includes(error.failure)) throw error;
+    delays.push(500);
+    return resolve();
+  }
+}
+{
+  const delays = [];
+  let calls = 0;
+  await automatedGrab(async () => {
+    if (++calls === 1) throw host.fail('throttled', 'old quota classification');
+  }, delays);
+  assert.deepEqual(delays, [500]);
+  assert.equal(calls, 2);
+}
+const resolveSelected = setup => plugin.resolveFile(selectedRelease, setup.config, setup.testHost);
+const quotaReply = { success: 0, error: 'session expired', message: 'DOWNLOAD_LIMIT_REACHED' };
+for (const status of [200, 401, 403]) {
+  const setup = eapiCase([Response.json(quotaReply, { status }), fixture('eapi-empty.json'), fixture('eapi-file-success.json')]);
+  const delays = [];
+  const now = Date.now;
+  let clock = now();
+  try {
+    Date.now = () => clock;
+    await assert.rejects(automatedGrab(() => resolveSelected(setup), delays),
+      { failure: 'error', message: 'Z-Library download limit reached' });
+    assert.deepEqual(delays, [], 'no 500 ms source retry');
+    assert.equal(setup.calls.length, 2, 'quota takes precedence over session renewal');
+    assert.deepEqual(await plugin.search(titleQuery, setup.config, setup.testHost), []);
+    clock += 299999;
+    await assert.rejects(plugin.resolveFile({ ...selectedRelease, guid: '102:Next' }, setup.config, setup.testHost),
+      { failure: 'error', message: /download limit reached/ });
+    assert.equal(setup.calls.length, 3, 'only the search reached the provider during the quota pause');
+    clock++;
+    assert.equal((await resolveSelected(setup)).format, 'epub');
+  } finally { Date.now = now; }
+}
+// A concurrent refusal must also stop an already-running grab from sending
+// a second request for a cookie challenge or renewing a rejected session.
+for (const late of [challenge({ location: filePath, 'set-cookie': 'challenge=fixture-token; Path=/eapi/book' }),
+  new Response(null, { status: 401 })]) {
+  const setup = eapiCase([quotaReply]);
+  const started = deferred();
+  const delayed = deferred();
+  const fetch = setup.testHost.fetch;
+  setup.testHost.fetch = (url, init) => {
+    if (!url.endsWith(filePath)) return fetch(url, init);
+    setup.calls.push({ url, ...init });
+    started.resolve();
+    return delayed.promise;
+  };
+  const pending = resolveSelected(setup);
+  await started.promise;
+  await assert.rejects(plugin.resolveFile({ ...selectedRelease, guid: '102:Next' }, setup.config, setup.testHost),
+    { failure: 'error', message: /download limit reached/ });
+  delayed.resolve(late);
+  await assert.rejects(pending, { failure: 'error', message: /download limit reached/ });
+  assert.equal(setup.calls.length, 3, 'one shared login and two initial file requests');
+}
+{
+  const setup = eapiCase([challenge({}, 429), fixture('eapi-file-success.json')]);
+  const fetch = setup.testHost.fetch;
+  setup.testHost.fetch = async (url, init) => {
+    const response = await fetch(url, init);
+    if (response.status === 429) plugin.forget(setup.config.id);
+    return response;
+  };
+  await assert.rejects(resolveSelected(setup), { failure: 'error' });
+  assert.equal((await resolveSelected(setup)).format, 'epub', 'late 429 cannot pause a forgotten source');
+}
+for (const reset of ['forget', 'credential', 'baseUrl']) {
+  const setup = eapiCase([quotaReply, fixture('eapi-file-success.json')]);
+  await assert.rejects(resolveSelected(setup), { failure: 'error' });
+  if (reset === 'forget') plugin.forget(setup.config.id);
+  else setup.config[reset] = reset === 'baseUrl' ? 'https://other.invalid' : 'changed';
+  assert.equal((await resolveSelected(setup)).format, 'epub');
+}
+{
+  const setup = eapiCase([fixture('eapi-file-limit.json'), fixture('eapi-file-success.json')]);
+  await assert.rejects(resolveSelected(setup), { failure: 'error' });
+  assert.equal((await resolveSelected(setup)).format, 'epub', 'ambiguous refusal does not pause downloads');
+}
+for (const [status, hint, seconds] of [
+  [429, '120', 120], [429, null, 60], [429, 'invalid', 60], [429, '0', 60],
+  [429, 'Thu, 01 Jan 1970 00:00:00 GMT', 60], [429, '7200', 3600],
+  [429, 'date', 90], [503, '30', 30], [307, '15', 15],
+]) {
+  const now = Date.now;
+  let clock = Math.floor(now() / 1000) * 1000;
+  const headers = { location: filePath, 'set-cookie': 'challenge=fixture-token; Path=/eapi/book' };
+  if (hint !== null) headers['retry-after'] = hint === 'date' ? new Date(clock + 90000).toUTCString() : hint;
+  const setup = eapiCase([challenge(headers, status), fixture('eapi-file-success.json')]);
+  const delays = [];
+  try {
+    Date.now = () => clock;
+    await assert.rejects(automatedGrab(() => resolveSelected(setup), delays), { failure: 'error' });
+    assert.equal(setup.calls.length, 2, 'no immediate redirect or transport replay');
+    clock += seconds * 1000 - 1;
+    await assert.rejects(automatedGrab(() => resolveSelected(setup), delays), { failure: 'error', cooldownSeconds: 1 });
+    assert.deepEqual(delays, []);
+    await assert.rejects(plugin.search(titleQuery, setup.config, setup.testHost), { failure: 'throttled' });
+    assert.equal(setup.calls.length, 2);
+    clock++;
+    assert.equal((await resolveSelected(setup)).format, 'epub');
+  } finally { Date.now = now; }
+}
+{
+  const setup = eapiCase([], {}, { 'retry-after': '90' }, 429);
+  const delays = [];
+  await assert.rejects(automatedGrab(() => resolveSelected(setup), delays), { failure: 'error', message: /429/ });
+  await assert.rejects(automatedGrab(() => resolveSelected(setup), delays), { failure: 'error', message: /paused/ });
+  assert.deepEqual(delays, []);
+  assert.equal(setup.calls.length, 1, 'active cooldown prevents another login');
+}
+{
+  const setup = eapiCase([challenge({}, 429)]);
+  await assert.rejects(plugin.search(titleQuery, setup.config, setup.testHost), { failure: 'throttled' });
+  await assert.rejects(resolveSelected(setup), { failure: 'error', message: /paused/ });
+  assert.equal(setup.calls.length, 2, 'resolution respects search cooldown');
+}
 const fileChallenge = (location = filePath) => challenge({ location, 'set-cookie': 'challenge=fixture-token; Path=/eapi/book' });
 {
   const setup = eapiCase([fileChallenge(), fixture('eapi-file-success.json'), fixture('eapi-file-success.json')]);
@@ -1300,7 +1425,7 @@ for (const [fixtureName, expected] of [
   await assert.rejects(plugin.resolveFile(selectedRelease, setup.config, setup.testHost),
     { failure: 'error', message: 'book is no longer available' });
 }
-for (const [status, failure] of [[401, 'unauthorized'], [404, 'error'], [429, 'throttled']]) {
+for (const [status, failure] of [[401, 'unauthorized'], [404, 'error'], [429, 'error']]) {
   const reply = { body: { success: 0 }, status };
   const setup = eapiCase(status === 401 ? [reply, reply] : [reply]);
   await assert.rejects(plugin.resolveFile(selectedRelease, setup.config, setup.testHost), { failure });
